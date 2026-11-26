@@ -1,28 +1,22 @@
-# DeskGrid v0.2.0
+# DeskGrid v0.3.0
 
 Organizador de ícones da Área de Trabalho do Windows em grupos (estilo Stardock Fences), escrito 100% em **Rust**.
 
-## Funcionalidades
+## Novidades da v0.3.0
 
-- **Animações suaves ao abrir e fechar (60 FPS):** escolha a direção para cada grupo ou globalmente (**Para cima ↑**, **Para baixo ↓**, **Esquerda ←**, **Direita →** ou **Centro / Zoom ⤢**) e ajuste a velocidade (*Instantânea*, *Rápida*, *Suave* ou *Lenta*).
-- **Modo "Mostrar todos os ícones":**
-  - **Por grupo:** opção *Mostrar todos os ícones (auto-altura)* no menu do grupo para expandir automaticamente sem barra de rolagem.
-  - **Global (Bandeja):** *Modo: Mostrar todos os ícones juntos* exibe todos os ícones da Área de Trabalho num único painel (sem perder seus grupos salvos ao desativar), além de *Expandir todos os grupos*.
-- **Personalização estilo CSS (com hot-reload ao vivo):**
-  - Tire completamente a cor de fundo (**Sem cor / Transparente** ou **Opacidade 0%**) e ajuste transparência de `0%` a `100%`, bordas, arredondamento (`border-radius`), modo do cabeçalho (*Sempre visível*, *Mostrar ao passar o mouse*, *Sem fundo*) e tamanho dos ícones.
-  - Edite `%APPDATA%\DeskGrid\style.css` com seletores `.group`, `#group-<id>` e `.group[title="Nome"]` — ao salvar o arquivo, o DeskGrid aplica as mudanças instantaneamente!
-- **Troca de ícones personalizada:**
-  - Troque o ícone de qualquer atalho/arquivo (clique direito no ícone → *Trocar ícone...*), o ícone do cabeçalho de cada grupo ou o ícone da bandeja do sistema usando `.ico`, `.png`, `.jpg`, `.bmp`, `.webp` ou `.exe`.
-- **Agrupamento automático + arrastar e soltar entre grupos**, sincronização em tempo real com a pasta Desktop e persistência em `%APPDATA%\DeskGrid\layout.json`.
+- **Pastas aninhadas (subpastas recursivas):** crie subpastas dentro de qualquer grupo — e subpastas dentro de outras subpastas! Arraste aplicativos ou subpastas direto para cima de uma subpasta para aninhá-los, dê duplo clique para entrar e clique em `←` (ou `Backspace`) para voltar.
+- **Orientação da pasta em todos os lados + modo sem nome:** coloque o cabeçalho **Em cima**, **Embaixo**, **Na esquerda** (abrindo para a direita) ou **Na direita** (abrindo para a esquerda), escolhendo entre **Ícone + Nome**, **Só ícone (sem nome)** ou **Só nome**.
+- **Animação "Antes e Depois" com trava:** defina visualmente exatamente onde e em qual tamanho a pasta fica **FECHADA (Antes)** e exatamente onde/como ela fica **ABERTA (Depois)** — e **trave a animação** para abrir e fechar sempre nesse trajeto exato com apenas 1 clique!
 
-## Como compilar e executar
+## Outras funcionalidades
 
-```powershell
-cargo build --release
-.\target\release\deskgrid.exe
-```
+- **Animações suaves (60 FPS)** em 5 direções automáticas + velocidade ajustável.
+- **Modo "Mostrar todos os ícones"** por grupo (auto-altura) ou global na bandeja (*Todos os ícones juntos*).
+- **Personalização estilo CSS (`%APPDATA%\DeskGrid\style.css`)** com hot-reload ao vivo, fundo 100% transparente (`0%`) e menus de borda/arredondamento/tamanho dos ícones.
+- **Troca de ícones personalizada** para qualquer atalho, subpasta, grupo ou bandeja do sistema (`.ico`, `.png`, `.jpg`, `.bmp`, `.webp`, `.exe`).
 
 ## Versões salvas no Git
 
-- `v0.1.0` — versão inicial (tag Git `v0.1.0` + backup `deskgrid-v0.1.0.exe`).
-- `v0.2.0` — animações direcionais, modo todos os ícones, CSS ao vivo e troca de ícones.
+- `v0.1.0` — versão inicial (`deskgrid-v0.1.0.exe`)
+- `v0.2.0` — animações direcionais, modo todos os ícones, CSS ao vivo e troca de ícones (`deskgrid-v0.2.0.exe`)
+- `v0.3.0` — pastas aninhadas, orientação lateral / só ícone e gravação de animação Antes ↔ Depois travada (`deskgrid-v0.3.0.exe`)

@@ -134,11 +134,75 @@ impl CollapseDirection {
 
     pub fn display_name(&self) -> &'static str {
         match self {
-            CollapseDirection::Up => "Para cima (↑)",
-            CollapseDirection::Down => "Para baixo (↓)",
-            CollapseDirection::Left => "Para a esquerda (←)",
-            CollapseDirection::Right => "Para a direita (→)",
-            CollapseDirection::Center => "Centro / Zoom (⤢)",
+            CollapseDirection::Up => "Fechar para cima (↑) / Abrir para baixo",
+            CollapseDirection::Down => "Fechar para baixo (↓) / Abrir para cima",
+            CollapseDirection::Left => "Fechar para esquerda (←) / Abrir para direita",
+            CollapseDirection::Right => "Fechar para direita (→) / Abrir para esquerda",
+            CollapseDirection::Center => "Fechar no centro (⤢) / Abrir do centro",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HeaderSide {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl HeaderSide {
+    pub const ALL: [HeaderSide; 4] = [
+        HeaderSide::Top,
+        HeaderSide::Bottom,
+        HeaderSide::Left,
+        HeaderSide::Right,
+    ];
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            HeaderSide::Top => "Em cima (padrão)",
+            HeaderSide::Bottom => "Embaixo (abre para cima)",
+            HeaderSide::Left => "Na esquerda (abre para direita)",
+            HeaderSide::Right => "Na direita (abre para esquerda)",
+        }
+    }
+
+    pub fn is_vertical(&self) -> bool {
+        matches!(self, HeaderSide::Left | HeaderSide::Right)
+    }
+
+    pub fn natural_collapse_direction(&self) -> CollapseDirection {
+        match self {
+            HeaderSide::Top => CollapseDirection::Up,
+            HeaderSide::Bottom => CollapseDirection::Down,
+            HeaderSide::Left => CollapseDirection::Left,
+            HeaderSide::Right => CollapseDirection::Right,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HeaderLabelMode {
+    #[default]
+    IconAndName,
+    IconOnly,
+    NameOnly,
+}
+
+impl HeaderLabelMode {
+    pub const ALL: [HeaderLabelMode; 3] = [
+        HeaderLabelMode::IconAndName,
+        HeaderLabelMode::IconOnly,
+        HeaderLabelMode::NameOnly,
+    ];
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            HeaderLabelMode::IconAndName => "Ícone + Nome",
+            HeaderLabelMode::IconOnly => "Só ícone (sem nome)",
+            HeaderLabelMode::NameOnly => "Só nome (sem ícone)",
         }
     }
 }
@@ -199,6 +263,64 @@ impl HeaderMode {
             HeaderMode::Always => "Sempre visível",
             HeaderMode::Hover => "Mostrar ao passar o mouse",
             HeaderMode::Transparent => "Cabeçalho sem fundo",
+        }
+    }
+}
+
+/// Recursive virtual folder nested inside a group (or inside another virtual folder).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualFolder {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub custom_icon: Option<String>,
+    #[serde(default)]
+    pub items: Vec<String>,
+    #[serde(default)]
+    pub subfolders: Vec<VirtualFolder>,
+}
+
+impl VirtualFolder {
+    pub fn total_entries(&self) -> usize {
+        self.items.len() + self.subfolders.len()
+    }
+
+    fn sync_recursive(&mut self, valid_keys: &HashSet<&str>, assigned: &mut HashSet<String>) {
+        let mut seen = HashSet::new();
+        self.items.retain(|key| {
+            let keep = valid_keys.contains(key.as_str())
+                && !assigned.contains(key)
+                && seen.insert(key.clone());
+            if keep {
+                assigned.insert(key.clone());
+            }
+            keep
+        });
+        for sf in &mut self.subfolders {
+            sf.sync_recursive(valid_keys, assigned);
+        }
+    }
+
+    fn sort_items_recursive(&mut self, item_map: &HashMap<String, DesktopItem>) {
+        self.subfolders
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.items.sort_by(|a, b| {
+            let na = item_map
+                .get(a)
+                .map(|i| i.name.to_lowercase())
+                .unwrap_or_else(|| a.clone());
+            let nb = item_map
+                .get(b)
+                .map(|i| i.name.to_lowercase())
+                .unwrap_or_else(|| b.clone());
+            na.cmp(&nb)
+        });
+    }
+
+    fn collect_all_items(&self, out: &mut Vec<String>) {
+        out.extend(self.items.iter().cloned());
+        for sf in &self.subfolders {
+            sf.collect_all_items(out);
         }
     }
 }
@@ -318,9 +440,21 @@ pub struct Group {
     pub opacity: u8,
     pub items: Vec<String>,
     #[serde(default)]
+    pub subfolders: Vec<VirtualFolder>,
+    #[serde(default)]
     pub auto_category: Option<Category>,
     #[serde(default)]
     pub collapse_direction: CollapseDirection,
+    #[serde(default)]
+    pub header_side: HeaderSide,
+    #[serde(default)]
+    pub header_label_mode: HeaderLabelMode,
+    /// Custom "Before (Closed)" geometry `(x, y, width, height)` for Before/After animation.
+    #[serde(default)]
+    pub closed_rect: Option<(i32, i32, i32, i32)>,
+    /// When true, locks the Before ↔ After animation geometry so accidental drags don't shift it.
+    #[serde(default)]
+    pub animation_locked: bool,
     #[serde(default)]
     pub show_all_icons: bool,
     #[serde(default)]
@@ -329,8 +463,68 @@ pub struct Group {
     pub style: GroupStyle,
 }
 
+impl Group {
+    /// Returns `(subfolders, items)` at the requested nested `folder_path`.
+    /// If any segment in `folder_path` no longer exists, returns `None`.
+    pub fn entries_at<'a>(&'a self, folder_path: &[u64]) -> Option<(&'a [VirtualFolder], &'a [String])> {
+        let mut cur_folders = self.subfolders.as_slice();
+        let mut cur_items = self.items.as_slice();
+        for &fid in folder_path {
+            let found = cur_folders.iter().find(|f| f.id == fid)?;
+            cur_folders = found.subfolders.as_slice();
+            cur_items = found.items.as_slice();
+        }
+        Some((cur_folders, cur_items))
+    }
+
+    pub fn entries_at_mut<'a>(
+        &'a mut self,
+        folder_path: &[u64],
+    ) -> Option<(&'a mut Vec<VirtualFolder>, &'a mut Vec<String>)> {
+        if folder_path.is_empty() {
+            return Some((&mut self.subfolders, &mut self.items));
+        }
+        let mut cur = self.subfolders.iter_mut().find(|f| f.id == folder_path[0])?;
+        for &fid in &folder_path[1..] {
+            cur = cur.subfolders.iter_mut().find(|f| f.id == fid)?;
+        }
+        Some((&mut cur.subfolders, &mut cur.items))
+    }
+
+    pub fn current_folder_title(&self, folder_path: &[u64]) -> String {
+        if folder_path.is_empty() {
+            return self.title.clone();
+        }
+        let mut names = vec![self.title.clone()];
+        let mut cur = self.subfolders.as_slice();
+        for &fid in folder_path {
+            if let Some(f) = cur.iter().find(|sf| sf.id == fid) {
+                names.push(f.name.clone());
+                cur = f.subfolders.as_slice();
+            } else {
+                break;
+            }
+        }
+        if names.len() <= 2 {
+            names.join(" › ")
+        } else {
+            format!("{} › … › {}", names[0], names[names.len() - 1])
+        }
+    }
+
+    pub fn total_entries_at(&self, folder_path: &[u64]) -> usize {
+        self.entries_at(folder_path)
+            .map(|(f, i)| f.len() + i.len())
+            .unwrap_or(self.subfolders.len() + self.items.len())
+    }
+}
+
 fn default_opacity() -> u8 {
     212
+}
+
+fn default_next_folder_id() -> u64 {
+    1
 }
 
 pub const ALL_ICONS_GROUP_ID: u64 = 999_999;
@@ -338,6 +532,8 @@ pub const ALL_ICONS_GROUP_ID: u64 = 999_999;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutConfig {
     pub next_group_id: u64,
+    #[serde(default = "default_next_folder_id")]
+    pub next_folder_id: u64,
     #[serde(default)]
     pub locked: bool,
     #[serde(default = "default_true")]
@@ -392,6 +588,7 @@ impl LayoutConfig {
 
         let mut cfg = LayoutConfig {
             next_group_id: 1,
+            next_folder_id: 1,
             locked: false,
             pin_to_desktop: true,
             snap_to_grid: true,
@@ -429,12 +626,21 @@ impl LayoutConfig {
         let keys: Vec<String> = items.iter().map(|i| i.key.clone()).collect();
 
         if let Some(ref mut g) = self.all_icons_group {
-            // Preserve user ordering for items that still exist, append new items
             let valid: HashSet<&str> = keys.iter().map(|s| s.as_str()).collect();
-            g.items.retain(|k| valid.contains(k.as_str()));
-            let existing: HashSet<String> = g.items.iter().cloned().collect();
+            let mut assigned = HashSet::new();
+            let mut seen = HashSet::new();
+            g.items.retain(|k| {
+                let keep = valid.contains(k.as_str()) && seen.insert(k.clone());
+                if keep {
+                    assigned.insert(k.clone());
+                }
+                keep
+            });
+            for sf in &mut g.subfolders {
+                sf.sync_recursive(&valid, &mut assigned);
+            }
             for k in keys {
-                if !existing.contains(&k) {
+                if !assigned.contains(&k) {
                     g.items.push(k);
                 }
             }
@@ -452,8 +658,13 @@ impl LayoutConfig {
                 color: GroupColor::Slate,
                 opacity: default_opacity(),
                 items: keys,
+                subfolders: Vec::new(),
                 auto_category: None,
                 collapse_direction: self.default_collapse_direction,
+                header_side: HeaderSide::Top,
+                header_label_mode: HeaderLabelMode::IconAndName,
+                closed_rect: None,
+                animation_locked: false,
                 show_all_icons: true,
                 custom_icon: None,
                 style: GroupStyle::default(),
@@ -461,7 +672,6 @@ impl LayoutConfig {
         }
     }
 
-    /// Returns the currently displayed groups (either all custom groups or the unified All Icons group).
     pub fn active_groups(&self) -> Vec<&Group> {
         if self.show_all_mode {
             self.all_icons_group.iter().collect()
@@ -485,6 +695,9 @@ impl LayoutConfig {
                 }
                 keep
             });
+            for sf in &mut group.subfolders {
+                sf.sync_recursive(&valid_keys, &mut assigned);
+            }
         }
 
         if self.groups.is_empty() {
@@ -572,8 +785,13 @@ impl LayoutConfig {
                 color: cat.default_color(),
                 opacity: default_opacity(),
                 items: list,
+                subfolders: Vec::new(),
                 auto_category: Some(cat),
                 collapse_direction: self.default_collapse_direction,
+                header_side: HeaderSide::Top,
+                header_label_mode: HeaderLabelMode::IconAndName,
+                closed_rect: None,
+                animation_locked: false,
                 show_all_icons: false,
                 custom_icon: None,
                 style: GroupStyle::default(),
@@ -602,8 +820,13 @@ impl LayoutConfig {
                     color,
                     opacity: default_opacity(),
                     items: Vec::new(),
+                    subfolders: Vec::new(),
                     auto_category: cat,
                     collapse_direction: self.default_collapse_direction,
+                    header_side: HeaderSide::Top,
+                    header_label_mode: HeaderLabelMode::IconAndName,
+                    closed_rect: None,
+                    animation_locked: false,
                     show_all_icons: false,
                     custom_icon: None,
                     style: GroupStyle::default(),
@@ -636,8 +859,13 @@ impl LayoutConfig {
             color,
             opacity: default_opacity(),
             items: Vec::new(),
+            subfolders: Vec::new(),
             auto_category: None,
             collapse_direction: self.default_collapse_direction,
+            header_side: HeaderSide::Top,
+            header_label_mode: HeaderLabelMode::IconAndName,
+            closed_rect: None,
+            animation_locked: false,
             show_all_icons: false,
             custom_icon: None,
             style: GroupStyle::default(),
@@ -653,8 +881,12 @@ impl LayoutConfig {
             return false;
         };
         let removed = self.groups.remove(pos);
+        let mut rescued = removed.items;
+        for sf in &removed.subfolders {
+            sf.collect_all_items(&mut rescued);
+        }
         if let Some(first) = self.groups.first_mut() {
-            for item in removed.items {
+            for item in rescued {
                 if !first.items.contains(&item) {
                     first.items.push(item);
                 }
@@ -663,36 +895,134 @@ impl LayoutConfig {
         true
     }
 
-    pub fn move_item(
+    // --- Nested Virtual Folder Operations ---
+
+    pub fn create_subfolder(
+        &mut self,
+        group_id: u64,
+        folder_path: &[u64],
+        name: String,
+    ) -> Option<u64> {
+        let new_id = self.next_folder_id;
+        self.next_folder_id += 1;
+        let group = self.get_group_mut(group_id)?;
+        let (subfolders, _) = group.entries_at_mut(folder_path)?;
+        subfolders.push(VirtualFolder {
+            id: new_id,
+            name,
+            custom_icon: None,
+            items: Vec::new(),
+            subfolders: Vec::new(),
+        });
+        Some(new_id)
+    }
+
+    pub fn rename_subfolder(
+        &mut self,
+        group_id: u64,
+        folder_path: &[u64],
+        folder_id: u64,
+        new_name: String,
+    ) -> bool {
+        let Some(group) = self.get_group_mut(group_id) else {
+            return false;
+        };
+        let Some((subfolders, _)) = group.entries_at_mut(folder_path) else {
+            return false;
+        };
+        if let Some(sf) = subfolders.iter_mut().find(|f| f.id == folder_id) {
+            sf.name = new_name;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_subfolder_icon(
+        &mut self,
+        group_id: u64,
+        folder_path: &[u64],
+        folder_id: u64,
+        icon: Option<String>,
+    ) -> bool {
+        let Some(group) = self.get_group_mut(group_id) else {
+            return false;
+        };
+        let Some((subfolders, _)) = group.entries_at_mut(folder_path) else {
+            return false;
+        };
+        if let Some(sf) = subfolders.iter_mut().find(|f| f.id == folder_id) {
+            sf.custom_icon = icon;
+            return true;
+        }
+        false
+    }
+
+    /// Deletes a subfolder and safely moves its child items and subfolders up into its parent.
+    pub fn delete_subfolder(
+        &mut self,
+        group_id: u64,
+        folder_path: &[u64],
+        folder_id: u64,
+    ) -> bool {
+        let Some(group) = self.get_group_mut(group_id) else {
+            return false;
+        };
+        let Some((subfolders, parent_items)) = group.entries_at_mut(folder_path) else {
+            return false;
+        };
+        let Some(pos) = subfolders.iter().position(|f| f.id == folder_id) else {
+            return false;
+        };
+        let removed = subfolders.remove(pos);
+        for item in removed.items {
+            if !parent_items.contains(&item) {
+                parent_items.push(item);
+            }
+        }
+        for child_sf in removed.subfolders {
+            subfolders.push(child_sf);
+        }
+        true
+    }
+
+    /// Moves an item between any `(group_id, folder_path)` pair (including nesting into subfolders!).
+    pub fn move_item_nested(
         &mut self,
         item_key: &str,
         from_group_id: u64,
+        from_path: &[u64],
         to_group_id: u64,
+        to_path: &[u64],
         insert_index: Option<usize>,
     ) -> bool {
-        if from_group_id == to_group_id {
+        if from_group_id == to_group_id && from_path == to_path {
             let Some(group) = self.get_group_mut(from_group_id) else {
                 return false;
             };
-            let Some(old_idx) = group.items.iter().position(|k| k == item_key) else {
+            let Some((_, items)) = group.entries_at_mut(from_path) else {
+                return false;
+            };
+            let Some(old_idx) = items.iter().position(|k| k == item_key) else {
                 return false;
             };
             let target = insert_index
-                .unwrap_or(group.items.len().saturating_sub(1))
-                .min(group.items.len().saturating_sub(1));
+                .unwrap_or(items.len().saturating_sub(1))
+                .min(items.len().saturating_sub(1));
             if old_idx == target {
                 return false;
             }
-            let item = group.items.remove(old_idx);
-            let adjusted = target.min(group.items.len());
-            group.items.insert(adjusted, item);
+            let item = items.remove(old_idx);
+            let adjusted = target.min(items.len());
+            items.insert(adjusted, item);
             return true;
         }
 
         let mut extracted = None;
-        if let Some(src) = self.get_group_mut(from_group_id) {
-            if let Some(pos) = src.items.iter().position(|k| k == item_key) {
-                extracted = Some(src.items.remove(pos));
+        if let Some(src_g) = self.get_group_mut(from_group_id) {
+            if let Some((_, src_items)) = src_g.entries_at_mut(from_path) {
+                if let Some(pos) = src_items.iter().position(|k| k == item_key) {
+                    extracted = Some(src_items.remove(pos));
+                }
             }
         }
 
@@ -700,29 +1030,87 @@ impl LayoutConfig {
             return false;
         };
 
-        if let Some(dst) = self.get_group_mut(to_group_id) {
-            if !dst.items.contains(&item) {
-                let idx = insert_index.unwrap_or(dst.items.len()).min(dst.items.len());
-                dst.items.insert(idx, item);
+        if let Some(dst_g) = self.get_group_mut(to_group_id) {
+            if let Some((_, dst_items)) = dst_g.entries_at_mut(to_path) {
+                if !dst_items.contains(&item) {
+                    let idx = insert_index.unwrap_or(dst_items.len()).min(dst_items.len());
+                    dst_items.insert(idx, item);
+                }
+                return true;
             }
-            return true;
+        }
+        // Rollback if destination path vanished
+        if let Some(src_g) = self.get_group_mut(from_group_id) {
+            if let Some((_, src_items)) = src_g.entries_at_mut(from_path) {
+                src_items.push(item_key.to_string());
+            }
         }
         false
     }
 
-    pub fn sort_group(&mut self, group_id: u64, item_map: &HashMap<String, DesktopItem>) {
+    /// Moves a virtual subfolder into another folder path or group (preventing cycles).
+    pub fn move_subfolder_nested(
+        &mut self,
+        folder_id: u64,
+        from_group_id: u64,
+        from_path: &[u64],
+        to_group_id: u64,
+        to_path: &[u64],
+    ) -> bool {
+        // Prevent moving a folder into itself or its own descendant
+        if from_group_id == to_group_id && to_path.contains(&folder_id) {
+            return false;
+        }
+        if from_group_id == to_group_id && from_path == to_path {
+            return false;
+        }
+
+        let mut extracted = None;
+        if let Some(src_g) = self.get_group_mut(from_group_id) {
+            if let Some((src_folders, _)) = src_g.entries_at_mut(from_path) {
+                if let Some(pos) = src_folders.iter().position(|f| f.id == folder_id) {
+                    extracted = Some(src_folders.remove(pos));
+                }
+            }
+        }
+
+        let Some(folder) = extracted else {
+            return false;
+        };
+
+        if let Some(dst_g) = self.get_group_mut(to_group_id) {
+            if let Some((dst_folders, _)) = dst_g.entries_at_mut(to_path) {
+                dst_folders.push(folder);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn sort_folder(
+        &mut self,
+        group_id: u64,
+        folder_path: &[u64],
+        item_map: &HashMap<String, DesktopItem>,
+    ) {
         if let Some(group) = self.get_group_mut(group_id) {
-            group.items.sort_by(|a, b| {
-                let na = item_map
-                    .get(a)
-                    .map(|i| i.name.to_lowercase())
-                    .unwrap_or_else(|| a.clone());
-                let nb = item_map
-                    .get(b)
-                    .map(|i| i.name.to_lowercase())
-                    .unwrap_or_else(|| b.clone());
-                na.cmp(&nb)
-            });
+            if let Some((subfolders, items)) = group.entries_at_mut(folder_path) {
+                subfolders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                items.sort_by(|a, b| {
+                    let na = item_map
+                        .get(a)
+                        .map(|i| i.name.to_lowercase())
+                        .unwrap_or_else(|| a.clone());
+                    let nb = item_map
+                        .get(b)
+                        .map(|i| i.name.to_lowercase())
+                        .unwrap_or_else(|| b.clone());
+                    na.cmp(&nb)
+                });
+                for sf in subfolders.iter_mut() {
+                    sf.sort_items_recursive(item_map);
+                }
+            }
         }
     }
 
@@ -769,13 +1157,15 @@ mod tests {
     }
 
     #[test]
-    fn auto_organize_and_move_between_groups() {
+    fn nested_subfolders_move_and_sync_cleanly() {
         let items = vec![
-            fake_item("Chrome", "lnk", false),
+            fake_item("Steam", "lnk", false),
+            fake_item("Minecraft", "lnk", false),
             fake_item("Notas", "txt", false),
         ];
         let mut cfg = LayoutConfig {
             next_group_id: 1,
+            next_folder_id: 1,
             locked: false,
             pin_to_desktop: true,
             snap_to_grid: true,
@@ -788,14 +1178,30 @@ mod tests {
             groups: Vec::new(),
         };
         cfg.auto_organize(&items, (0, 0, 1920, 1040));
-        assert_eq!(cfg.groups.len(), 2);
-
         let g1 = cfg.groups[0].id;
-        let g2 = cfg.groups[1].id;
-        let key = items[0].key.clone();
-        assert!(cfg.move_item(&key, g1, g2, Some(0)));
-        assert!(cfg.groups[0].items.is_empty());
-        assert_eq!(cfg.groups[1].items.len(), 2);
-        assert_eq!(cfg.groups[1].items[0], key);
+
+        // Create nested folders: Jogos -> RPG
+        let f_jogos = cfg.create_subfolder(g1, &[], "Jogos".into()).unwrap();
+        let f_rpg = cfg.create_subfolder(g1, &[f_jogos], "RPG".into()).unwrap();
+
+        // Move Steam into Jogos -> RPG
+        let steam_key = items[0].key.clone();
+        assert!(cfg.move_item_nested(&steam_key, g1, &[], g1, &[f_jogos, f_rpg], None));
+
+        // Verify breadcrumb and item placement
+        let grp = cfg.get_group(g1).unwrap();
+        assert_eq!(grp.entries_at(&[f_jogos, f_rpg]).unwrap().1, &[steam_key.clone()]);
+        assert!(grp.current_folder_title(&[f_jogos, f_rpg]).contains("RPG"));
+
+        // Sync must preserve nested item without duplicating it at root
+        cfg.sync_with_desktop(&items, (0, 0, 1920, 1040));
+        let grp = cfg.get_group(g1).unwrap();
+        assert!(!grp.items.contains(&steam_key));
+        assert_eq!(grp.entries_at(&[f_jogos, f_rpg]).unwrap().1.len(), 1);
+
+        // Deleting subfolder rescues its items to parent
+        assert!(cfg.delete_subfolder(g1, &[f_jogos], f_rpg));
+        let grp = cfg.get_group(g1).unwrap();
+        assert_eq!(grp.entries_at(&[f_jogos]).unwrap().1, &[steam_key]);
     }
 }

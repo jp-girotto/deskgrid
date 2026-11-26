@@ -6,12 +6,13 @@ use crate::desktop::{
 };
 use crate::icons::{icon_image_to_hicon, load_custom_image, IconCache};
 use crate::model::{
-    AnimationSpeed, CollapseDirection, DesktopItem, GroupColor, GroupStyle, HeaderMode,
-    LayoutConfig, ALL_ICONS_GROUP_ID,
+    AnimationSpeed, CollapseDirection, DesktopItem, GroupColor, GroupStyle, HeaderLabelMode,
+    HeaderMode, HeaderSide, LayoutConfig, ALL_ICONS_GROUP_ID,
 };
 use crate::renderer::{
-    drop_slot_at, hit_test, max_scroll, render_group, target_rect, FontPack, HitZone, RenderState,
-    MIN_HEIGHT, MIN_WIDTH,
+    collapsed_rect, drop_target_at, expanded_rect, hit_test, max_scroll, render_group, target_rect,
+    DropTargetKind, FontPack, HitZone, RecordingPhase, RenderState, HEADER_HEIGHT,
+    MIN_EXPANDED_WIDTH, MIN_HEIGHT, MIN_WIDTH,
 };
 use notify::RecommendedWatcher;
 use std::cell::RefCell;
@@ -90,6 +91,13 @@ const GRP_CMD_EDIT_CSS: u32 = 2007;
 const GRP_CMD_RESET_STYLE: u32 = 2008;
 const GRP_CMD_PICK_ICON: u32 = 2009;
 const GRP_CMD_CLEAR_ICON: u32 = 2010;
+const GRP_CMD_NEW_SUBFOLDER: u32 = 2011;
+const GRP_CMD_ANIM_WIZARD: u32 = 2012;
+const GRP_CMD_ANIM_SET_CLOSED: u32 = 2013;
+const GRP_CMD_ANIM_SET_OPEN: u32 = 2014;
+const GRP_CMD_ANIM_TEST: u32 = 2015;
+const GRP_CMD_ANIM_LOCK: u32 = 2016;
+const GRP_CMD_ANIM_CLEAR: u32 = 2017;
 
 const GRP_CMD_COLOR_BASE: u32 = 2100;
 const GRP_CMD_OPACITY_BASE: u32 = 2200;
@@ -98,13 +106,26 @@ const GRP_CMD_HEADER_BASE: u32 = 2320;
 const GRP_CMD_BORDER_BASE: u32 = 2340;
 const GRP_CMD_RADIUS_BASE: u32 = 2360;
 const GRP_CMD_ICONSIZE_BASE: u32 = 2380;
+const GRP_CMD_SIDE_BASE: u32 = 2400;
+const GRP_CMD_LABEL_BASE: u32 = 2420;
 
 // Item commands
 const ITEM_CMD_OPEN: u32 = 3001;
 const ITEM_CMD_LOCATION: u32 = 3002;
 const ITEM_CMD_PICK_ICON: u32 = 3003;
 const ITEM_CMD_RESET_ICON: u32 = 3004;
-const ITEM_CMD_MOVE_BASE: u32 = 3100;
+const ITEM_CMD_MOVE_UP: u32 = 3005;
+const ITEM_CMD_MOVE_SUB_BASE: u32 = 3100;
+const ITEM_CMD_MOVE_GRP_BASE: u32 = 3300;
+
+// Subfolder commands
+const SUB_CMD_OPEN: u32 = 4001;
+const SUB_CMD_RENAME: u32 = 4002;
+const SUB_CMD_NEW_CHILD: u32 = 4003;
+const SUB_CMD_PICK_ICON: u32 = 4004;
+const SUB_CMD_RESET_ICON: u32 = 4005;
+const SUB_CMD_MOVE_UP: u32 = 4006;
+const SUB_CMD_DELETE: u32 = 4007;
 
 static PIN_TO_DESKTOP: AtomicBool = AtomicBool::new(true);
 
@@ -125,7 +146,6 @@ impl AnimState {
         }
         let elapsed = now.duration_since(self.start).as_secs_f32() * 1000.0;
         let raw_t = (elapsed / self.duration_ms).clamp(0.0, 1.0);
-        // Smooth ease-out cubic
         let eased = 1.0 - (1.0 - raw_t).powi(3);
         let lerp = |a: i32, b: i32| -> i32 { (a as f32 + (b - a) as f32 * eased).round() as i32 };
         let rect = (
@@ -144,44 +164,71 @@ impl AnimState {
 }
 
 #[derive(Debug, Clone)]
+struct RecordingAnim {
+    group_id: u64,
+    phase: RecordingPhase,
+    wizard_chain: bool,
+}
+
+#[derive(Debug, Clone)]
+enum DragPayload {
+    Item { item_index: usize, item_key: String },
+    Subfolder { folder_index: usize, folder_id: u64 },
+}
+
+#[derive(Debug, Clone)]
 enum DragOp {
     MoveGroup {
         group_id: u64,
+        editing_closed_rect: bool,
         start_cursor: (i32, i32),
         start_pos: (i32, i32),
     },
     ResizeGroup {
         group_id: u64,
+        editing_closed_rect: bool,
         mode: HitZone,
         start_cursor: (i32, i32),
         start_size: (i32, i32),
     },
-    DragItemPending {
+    DragEntryPending {
         group_id: u64,
-        item_index: usize,
-        item_key: String,
+        from_path: Vec<u64>,
+        payload: DragPayload,
         start_cursor: (i32, i32),
     },
-    DragItemActive {
+    DragEntryActive {
         from_group_id: u64,
-        item_index: usize,
-        item_key: String,
+        from_path: Vec<u64>,
+        payload: DragPayload,
         target_group_id: Option<u64>,
-        target_slot: Option<usize>,
+        target_kind: Option<DropTargetKind>,
     },
 }
 
 struct GroupUiState {
     hwnd: HWND,
+    folder_path: Vec<u64>,
     hover_zone: HitZone,
-    selected_index: Option<usize>,
+    selected_entry: Option<HitZone>,
     scroll_offset: i32,
     tracking_mouse: bool,
     current_rect: (i32, i32, i32, i32),
 }
 
-struct EditingTitle {
+#[derive(Debug, Clone)]
+enum EditTarget {
+    GroupTitle,
+    Subfolder {
+        folder_path: Vec<u64>,
+        folder_id: u64,
+        folder_idx: usize,
+    },
+}
+
+struct EditingState {
     group_id: u64,
+    target: EditTarget,
     buffer: String,
 }
 
@@ -199,7 +246,8 @@ struct AppController {
     anims: HashMap<u64, AnimState>,
     anim_timer_active: bool,
     drag: Option<DragOp>,
-    editing: Option<EditingTitle>,
+    editing: Option<EditingState>,
+    recording: Option<RecordingAnim>,
     _desktop_watcher: Option<RecommendedWatcher>,
     _css_watcher: Option<RecommendedWatcher>,
 }
@@ -282,6 +330,7 @@ pub fn run() -> Result<(), String> {
             anim_timer_active: false,
             drag: None,
             editing: None,
+            recording: None,
             _desktop_watcher: desktop_watcher,
             _css_watcher: css_watcher,
         };
@@ -352,6 +401,7 @@ fn rebuild_all_group_windows() {
         app.anims.clear();
         app.drag = None;
         app.editing = None;
+        app.recording = None;
         list
     })
     .unwrap_or_default();
@@ -369,7 +419,7 @@ fn rebuild_all_group_windows() {
             .into_iter()
             .map(|g| {
                 let style = app.stylesheet.resolve_for_group(g);
-                let (x, y, w, h) = target_rect(g, &style, max_h);
+                let (x, y, w, h) = target_rect(g, &[], &style, max_h);
                 (g.id, x, y, w, h, app.hinstance, app.config.pin_to_desktop)
             })
             .collect()
@@ -418,8 +468,9 @@ fn create_group_window(
             group_id,
             GroupUiState {
                 hwnd,
+                folder_path: Vec::new(),
                 hover_zone: HitZone::Outside,
-                selected_index: None,
+                selected_entry: None,
                 scroll_offset: 0,
                 tracking_mouse: false,
                 current_rect: (x, y, w, h),
@@ -471,11 +522,20 @@ fn repaint_group(group_id: u64) {
         let style = app.stylesheet.resolve_for_group(&group);
         let locked = app.config.locked;
 
+        let folder_path = {
+            let ui = app.windows.get_mut(&group_id)?;
+            // Validate folder_path still exists
+            while !ui.folder_path.is_empty() && group.entries_at(&ui.folder_path).is_none() {
+                ui.folder_path.pop();
+            }
+            ui.folder_path.clone()
+        };
+
         let (rect, content_alpha, override_size) = if let Some(anim) = app.anims.get(&group_id) {
             let (r, alpha, _) = anim.sample(now);
             (r, alpha, Some((r.2, r.3)))
         } else {
-            let r = target_rect(&group, &style, max_h);
+            let r = target_rect(&group, &folder_path, &style, max_h);
             let alpha = if group.collapsed { 0.0 } else { 1.0 };
             (r, alpha, None)
         };
@@ -485,50 +545,77 @@ fn repaint_group(group_id: u64) {
         let hwnd = ui.hwnd;
         let hover_zone = ui.hover_zone;
         let is_hovered_any = ui.hover_zone != HitZone::Outside;
-        let selected_index = ui.selected_index;
+        let selected_entry = ui.selected_entry;
         let scroll_offset = ui.scroll_offset;
 
-        let (dragging_index, is_drag_target, drop_slot) = match &app.drag {
-            Some(DragOp::DragItemActive {
-                from_group_id,
-                item_index,
-                target_group_id,
-                target_slot,
-                ..
-            }) => (
-                if *from_group_id == group_id {
-                    Some(*item_index)
-                } else {
-                    None
-                },
-                *target_group_id == Some(group_id),
-                if *target_group_id == Some(group_id) {
-                    *target_slot
-                } else {
-                    None
-                },
-            ),
-            _ => (None, false, None),
+        let (dragging_entry, is_drag_target, drop_slot, drop_into_folder, drop_into_parent) =
+            match &app.drag {
+                Some(DragOp::DragEntryActive {
+                    from_group_id,
+                    payload,
+                    target_group_id,
+                    target_kind,
+                    ..
+                }) => {
+                    let dragging = if *from_group_id == group_id {
+                        match payload {
+                            DragPayload::Item { item_index, .. } => Some(HitZone::Item(*item_index)),
+                            DragPayload::Subfolder { folder_index, .. } => {
+                                Some(HitZone::Subfolder(*folder_index))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let is_tgt = *target_group_id == Some(group_id);
+                    let (slot, into_f, into_p) = if is_tgt {
+                        match target_kind {
+                            Some(DropTargetKind::ItemSlot(s)) => (Some(*s), None, false),
+                            Some(DropTargetKind::IntoSubfolder(f)) => (None, Some(*f), false),
+                            Some(DropTargetKind::IntoParent) => (None, None, true),
+                            None => (None, None, false),
+                        }
+                    } else {
+                        (None, None, false)
+                    };
+                    (dragging, is_tgt, slot, into_f, into_p)
+                }
+                _ => (None, false, None, None, false),
+            };
+
+        let (editing_text, editing_subfolder_idx) = match &app.editing {
+            Some(e) if e.group_id == group_id => match &e.target {
+                EditTarget::GroupTitle => (Some(e.buffer.as_str()), None),
+                EditTarget::Subfolder { folder_idx, .. } => {
+                    (Some(e.buffer.as_str()), Some(*folder_idx))
+                }
+            },
+            _ => (None, None),
         };
 
-        let editing_title = app
-            .editing
+        let recording = app
+            .recording
             .as_ref()
-            .filter(|e| e.group_id == group_id)
-            .map(|e| e.buffer.as_str());
+            .filter(|r| r.group_id == group_id)
+            .map(|r| r.phase);
 
         let state = RenderState {
+            folder_path: &folder_path,
             hover_zone,
             is_hovered_any,
-            selected_index,
-            dragging_index,
+            selected_entry,
+            dragging_entry,
             is_drag_target,
             drop_slot,
+            drop_into_folder,
+            drop_into_parent,
             scroll_offset,
             locked,
-            editing_title,
+            editing_text,
+            editing_subfolder_idx,
             override_size,
             content_alpha,
+            recording,
         };
 
         let (w, h, bgra) = render_group(
@@ -563,7 +650,12 @@ fn repaint_all_groups() {
     }
 }
 
-fn start_animation(group_id: u64, from_rect: (i32, i32, i32, i32), to_rect: (i32, i32, i32, i32), opening: bool) {
+fn start_animation(
+    group_id: u64,
+    from_rect: (i32, i32, i32, i32),
+    to_rect: (i32, i32, i32, i32),
+    opening: bool,
+) {
     let timer_hwnd = with_app(|app| {
         let dur = app.config.animation_speed.duration_ms();
         if dur <= 1.0 || from_rect == to_rect {
@@ -629,6 +721,91 @@ fn tick_animations() {
 
     for gid in to_repaint {
         repaint_group(gid);
+    }
+}
+
+fn begin_record_animation(group_id: u64, phase: RecordingPhase, wizard_chain: bool) {
+    let max_h = work_area_max_h();
+    let anim_pair = with_app(|app| {
+        let folder_path = app
+            .windows
+            .get(&group_id)
+            .map(|u| u.folder_path.clone())
+            .unwrap_or_default();
+        let from_r = app.windows.get(&group_id)?.current_rect;
+        let g = app.config.get_group_mut(group_id)?;
+        let style = app.stylesheet.resolve_for_group(g);
+
+        match phase {
+            RecordingPhase::ClosedBefore => {
+                if g.closed_rect.is_none() {
+                    g.closed_rect = Some(collapsed_rect(g, &folder_path, &style, max_h));
+                }
+                g.collapsed = true;
+            }
+            RecordingPhase::OpenAfter => {
+                g.collapsed = false;
+            }
+        }
+
+        let g_clone = g.clone();
+        let to_r = target_rect(&g_clone, &folder_path, &style, max_h);
+        app.recording = Some(RecordingAnim {
+            group_id,
+            phase,
+            wizard_chain,
+        });
+        let _ = app.config.save();
+        Some((from_r, to_r, phase == RecordingPhase::OpenAfter))
+    })
+    .flatten();
+
+    if let Some((from_r, to_r, opening)) = anim_pair {
+        start_animation(group_id, from_r, to_r, opening);
+    }
+}
+
+fn commit_record_animation(group_id: u64) {
+    let next_step = with_app(|app| {
+        let rec = app.recording.take()?;
+        if rec.group_id != group_id {
+            app.recording = Some(rec);
+            return None;
+        }
+        let _ = app.config.save();
+        match rec.phase {
+            RecordingPhase::ClosedBefore => {
+                if rec.wizard_chain {
+                    return Some("next_open");
+                }
+                if let Some(g) = app.config.get_group_mut(group_id) {
+                    g.animation_locked = true;
+                    let _ = app.config.save();
+                }
+                Some("preview")
+            }
+            RecordingPhase::OpenAfter => {
+                if let Some(g) = app.config.get_group_mut(group_id) {
+                    if g.closed_rect.is_some() {
+                        g.animation_locked = true;
+                    }
+                    let _ = app.config.save();
+                }
+                Some("preview")
+            }
+        }
+    })
+    .flatten();
+
+    match next_step {
+        Some("next_open") => {
+            begin_record_animation(group_id, RecordingPhase::OpenAfter, false);
+        }
+        Some("preview") => {
+            // Smoothly preview the transition so the user sees their Before ↔ After live!
+            toggle_collapse(group_id);
+        }
+        _ => repaint_group(group_id),
     }
 }
 
@@ -700,8 +877,8 @@ fn refresh_desktop_items() {
         let _ = app.config.save();
         for g in app.config.active_groups() {
             let style = app.stylesheet.resolve_for_group(g);
-            let ms = max_scroll(g, &style, max_h);
             if let Some(ui) = app.windows.get_mut(&g.id) {
+                let ms = max_scroll(g, &ui.folder_path, &style, max_h);
                 ui.scroll_offset = ui.scroll_offset.min(ms);
             }
         }
@@ -728,7 +905,6 @@ fn reload_css() {
 fn create_new_group_and_edit() {
     let work_area = get_primary_work_area();
     let max_h = work_area_max_h();
-    // If currently in unified Show All mode, switch back to grouped mode first
     let was_show_all = with_app(|app| {
         if app.config.show_all_mode {
             app.config.show_all_mode = false;
@@ -749,7 +925,7 @@ fn create_new_group_and_edit() {
         let _ = app.config.save();
         let g = app.config.get_group(id).unwrap();
         let style = app.stylesheet.resolve_for_group(g);
-        let (x, y, w, h) = target_rect(g, &style, max_h);
+        let (x, y, w, h) = target_rect(g, &[], &style, max_h);
         (
             id,
             x,
@@ -765,8 +941,9 @@ fn create_new_group_and_edit() {
     if let Some((id, x, y, w, h, title, hinst, pin)) = created {
         create_group_window(id, x, y, w, h, hinst, pin);
         let hwnd = with_app(|app| {
-            app.editing = Some(EditingTitle {
+            app.editing = Some(EditingState {
                 group_id: id,
+                target: EditTarget::GroupTitle,
                 buffer: title,
             });
             app.windows.get(&id).map(|u| u.hwnd)
@@ -778,6 +955,48 @@ fn create_new_group_and_edit() {
                 let _ = SetForegroundWindow(hwnd);
                 let _ = SetFocus(hwnd);
             }
+        }
+    }
+}
+
+fn create_subfolder_and_edit(group_id: u64, target_path: Vec<u64>) {
+    let hwnd = with_app(|app| {
+        let count = app
+            .config
+            .get_group(group_id)?
+            .entries_at(&target_path)?
+            .0
+            .len();
+        let name = format!("Pasta {}", count + 1);
+        let new_id = app.config.create_subfolder(group_id, &target_path, name.clone())?;
+        let _ = app.config.save();
+
+        // Ensure group is expanded and showing target_path
+        if let Some(g) = app.config.get_group_mut(group_id) {
+            g.collapsed = false;
+        }
+        let ui = app.windows.get_mut(&group_id)?;
+        ui.folder_path = target_path.clone();
+        ui.scroll_offset = 0;
+
+        app.editing = Some(EditingState {
+            group_id,
+            target: EditTarget::Subfolder {
+                folder_path: target_path,
+                folder_id: new_id,
+                folder_idx: count,
+            },
+            buffer: name,
+        });
+        Some(ui.hwnd)
+    })
+    .flatten();
+
+    repaint_group(group_id);
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
         }
     }
 }
@@ -871,7 +1090,6 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     append_menu_item(menu, TRAY_CMD_REFRESH, "Atualizar ícones agora", false, true);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // Animation speed submenu
     if let Ok(speed_menu) = CreatePopupMenu() {
         for (i, sp) in AnimationSpeed::ALL.iter().enumerate() {
             append_menu_item(
@@ -886,7 +1104,6 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_POPUP, speed_menu.0 as usize, PCWSTR(lbl.as_ptr()));
     }
 
-    // Default animation direction submenu
     if let Ok(dir_menu) = CreatePopupMenu() {
         for (i, d) in CollapseDirection::ALL.iter().enumerate() {
             append_menu_item(
@@ -1140,11 +1357,20 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
         let g = app.config.get_group(group_id)?;
         let resolved = app.stylesheet.resolve_for_group(g);
         let can_delete = group_id != ALL_ICONS_GROUP_ID && app.config.groups.len() > 1;
+        let folder_path = app
+            .windows
+            .get(&group_id)
+            .map(|u| u.folder_path.clone())
+            .unwrap_or_default();
         Some((
             g.collapsed,
             g.color,
             g.opacity,
             g.collapse_direction,
+            g.header_side,
+            g.header_label_mode,
+            g.closed_rect.is_some(),
+            g.animation_locked,
             g.show_all_icons,
             g.custom_icon.is_some(),
             resolved.header_mode,
@@ -1152,14 +1378,20 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             resolved.border_radius,
             resolved.icon_size,
             can_delete,
+            folder_path,
         ))
     })
     .flatten();
+
     let Some((
         collapsed,
         current_color,
         current_opacity,
         current_dir,
+        current_side,
+        current_label,
+        has_before_after,
+        anim_locked,
         show_all_icons,
         has_custom_icon,
         current_header_mode,
@@ -1167,6 +1399,7 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
         current_br,
         current_icon_sz,
         can_delete,
+        folder_path,
     )) = info
     else {
         return;
@@ -1176,6 +1409,7 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
         return;
     };
 
+    append_menu_item(menu, GRP_CMD_NEW_SUBFOLDER, "+ Nova Subpasta aqui", false, true);
     append_menu_item(menu, GRP_CMD_RENAME, "Renomear grupo", false, true);
     append_menu_item(menu, GRP_CMD_SORT, "Ordenar A–Z", false, true);
     append_menu_item(
@@ -1198,22 +1432,90 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // Animation direction submenu
-    if let Ok(dir_menu) = CreatePopupMenu() {
-        for (i, d) in CollapseDirection::ALL.iter().enumerate() {
+    // Orientation / Side header & label mode submenu
+    if let Ok(side_menu) = CreatePopupMenu() {
+        for (i, s) in HeaderSide::ALL.iter().enumerate() {
             append_menu_item(
-                dir_menu,
-                GRP_CMD_DIR_BASE + i as u32,
-                d.display_name(),
-                *d == current_dir,
+                side_menu,
+                GRP_CMD_SIDE_BASE + i as u32,
+                s.display_name(),
+                *s == current_side,
                 true,
             );
         }
-        let label = str_to_wide_null("Animação (Direção abrir/fechar)");
-        let _ = AppendMenuW(menu, MF_POPUP, dir_menu.0 as usize, PCWSTR(label.as_ptr()));
+        let _ = AppendMenuW(side_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        for (i, l) in HeaderLabelMode::ALL.iter().enumerate() {
+            append_menu_item(
+                side_menu,
+                GRP_CMD_LABEL_BASE + i as u32,
+                l.display_name(),
+                *l == current_label,
+                true,
+            );
+        }
+        let label = str_to_wide_null("Lado da pasta e Rótulo");
+        let _ = AppendMenuW(menu, MF_POPUP, side_menu.0 as usize, PCWSTR(label.as_ptr()));
     }
 
-    // Color submenu (including Transparent!)
+    // Before/After Animation + Directions submenu
+    if let Ok(anim_menu) = CreatePopupMenu() {
+        append_menu_item(
+            anim_menu,
+            GRP_CMD_ANIM_WIZARD,
+            "★ Gravar Antes → Depois (assistente)",
+            false,
+            true,
+        );
+        append_menu_item(
+            anim_menu,
+            GRP_CMD_ANIM_SET_CLOSED,
+            "1. Definir posição FECHADA (Antes)...",
+            false,
+            true,
+        );
+        append_menu_item(
+            anim_menu,
+            GRP_CMD_ANIM_SET_OPEN,
+            "2. Definir posição ABERTA (Depois)...",
+            false,
+            true,
+        );
+        append_menu_item(
+            anim_menu,
+            GRP_CMD_ANIM_TEST,
+            "▶ Testar animação (Abrir / Fechar)",
+            false,
+            true,
+        );
+        append_menu_item(
+            anim_menu,
+            GRP_CMD_ANIM_LOCK,
+            "Travar animação (Antes ↔ Depois)",
+            anim_locked,
+            true,
+        );
+        append_menu_item(
+            anim_menu,
+            GRP_CMD_ANIM_CLEAR,
+            "Limpar Antes/Depois (voltar ao automático)",
+            false,
+            has_before_after || anim_locked,
+        );
+        let _ = AppendMenuW(anim_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        for (i, d) in CollapseDirection::ALL.iter().enumerate() {
+            append_menu_item(
+                anim_menu,
+                GRP_CMD_DIR_BASE + i as u32,
+                d.display_name(),
+                !has_before_after && *d == current_dir,
+                true,
+            );
+        }
+        let label = str_to_wide_null("Animação (Antes e Depois / Direção)");
+        let _ = AppendMenuW(menu, MF_POPUP, anim_menu.0 as usize, PCWSTR(label.as_ptr()));
+    }
+
+    // Color submenu
     if let Ok(color_menu) = CreatePopupMenu() {
         for (i, c) in GroupColor::ALL.iter().enumerate() {
             append_menu_item(
@@ -1228,7 +1530,7 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
         let _ = AppendMenuW(menu, MF_POPUP, color_menu.0 as usize, PCWSTR(label.as_ptr()));
     }
 
-    // Opacity submenu (0% .. 100%)
+    // Opacity submenu
     let opacities: [(u8, &str); 8] = [
         (0, "0% (Totalmente transparente)"),
         (51, "20% (Ultra leve)"),
@@ -1282,7 +1584,6 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             let lbl = str_to_wide_null("Cabeçalho");
             let _ = AppendMenuW(css_menu, MF_POPUP, hm_menu.0 as usize, PCWSTR(lbl.as_ptr()));
         }
-
         if let Ok(b_menu) = CreatePopupMenu() {
             for (i, (val, lbl)) in borders.iter().enumerate() {
                 append_menu_item(
@@ -1296,7 +1597,6 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             let lbl = str_to_wide_null("Borda");
             let _ = AppendMenuW(css_menu, MF_POPUP, b_menu.0 as usize, PCWSTR(lbl.as_ptr()));
         }
-
         if let Ok(r_menu) = CreatePopupMenu() {
             for (i, (val, lbl)) in radii.iter().enumerate() {
                 append_menu_item(
@@ -1310,7 +1610,6 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             let lbl = str_to_wide_null("Arredondamento (border-radius)");
             let _ = AppendMenuW(css_menu, MF_POPUP, r_menu.0 as usize, PCWSTR(lbl.as_ptr()));
         }
-
         if let Ok(is_menu) = CreatePopupMenu() {
             for (i, (val, lbl)) in icon_sizes.iter().enumerate() {
                 append_menu_item(
@@ -1324,7 +1623,6 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             let lbl = str_to_wide_null("Tamanho dos ícones");
             let _ = AppendMenuW(css_menu, MF_POPUP, is_menu.0 as usize, PCWSTR(lbl.as_ptr()));
         }
-
         let _ = AppendMenuW(css_menu, MF_SEPARATOR, 0, PCWSTR::null());
         append_menu_item(
             css_menu,
@@ -1340,7 +1638,6 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             false,
             true,
         );
-
         let label = str_to_wide_null("Estilo da janela (CSS)");
         let _ = AppendMenuW(menu, MF_POPUP, css_menu.0 as usize, PCWSTR(label.as_ptr()));
     }
@@ -1383,11 +1680,13 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
 
     match cmd {
+        GRP_CMD_NEW_SUBFOLDER => create_subfolder_and_edit(group_id, folder_path),
         GRP_CMD_RENAME => {
             with_app(|app| {
                 if let Some(g) = app.config.get_group(group_id) {
-                    app.editing = Some(EditingTitle {
+                    app.editing = Some(EditingState {
                         group_id,
+                        target: EditTarget::GroupTitle,
                         buffer: g.title.clone(),
                     });
                 }
@@ -1399,14 +1698,12 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
         GRP_CMD_SORT => {
             with_app(|app| {
                 let items = app.items.clone();
-                app.config.sort_group(group_id, &items);
+                app.config.sort_folder(group_id, &folder_path, &items);
                 let _ = app.config.save();
             });
             repaint_group(group_id);
         }
-        GRP_CMD_COLLAPSE => {
-            toggle_collapse(group_id);
-        }
+        GRP_CMD_COLLAPSE => toggle_collapse(group_id),
         GRP_CMD_TOGGLE_SHOW_ALL => {
             let max_h = work_area_max_h();
             let anim_rects = with_app(|app| {
@@ -1418,7 +1715,7 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
                 }
                 let g_clone = g.clone();
                 let style = app.stylesheet.resolve_for_group(&g_clone);
-                let to_r = target_rect(&g_clone, &style, max_h);
+                let to_r = target_rect(&g_clone, &folder_path, &style, max_h);
                 if let Some(ui) = app.windows.get_mut(&group_id) {
                     ui.scroll_offset = 0;
                 }
@@ -1429,6 +1726,48 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             if let Some((from_r, to_r)) = anim_rects {
                 start_animation(group_id, from_r, to_r, true);
             }
+        }
+        GRP_CMD_ANIM_WIZARD => {
+            begin_record_animation(group_id, RecordingPhase::ClosedBefore, true);
+        }
+        GRP_CMD_ANIM_SET_CLOSED => {
+            begin_record_animation(group_id, RecordingPhase::ClosedBefore, false);
+        }
+        GRP_CMD_ANIM_SET_OPEN => {
+            begin_record_animation(group_id, RecordingPhase::OpenAfter, false);
+        }
+        GRP_CMD_ANIM_TEST => toggle_collapse(group_id),
+        GRP_CMD_ANIM_LOCK => {
+            let max_h = work_area_max_h();
+            with_app(|app| {
+                if let Some(g) = app.config.get_group_mut(group_id) {
+                    g.animation_locked = !g.animation_locked;
+                    if g.animation_locked && g.closed_rect.is_none() {
+                        let style = app.stylesheet.resolve_for_group(g);
+                        g.closed_rect = Some(collapsed_rect(g, &folder_path, &style, max_h));
+                    }
+                    let _ = app.config.save();
+                }
+            });
+            repaint_group(group_id);
+        }
+        GRP_CMD_ANIM_CLEAR => {
+            with_app(|app| {
+                if let Some(g) = app.config.get_group_mut(group_id) {
+                    g.closed_rect = None;
+                    g.animation_locked = false;
+                    let _ = app.config.save();
+                }
+                if app
+                    .recording
+                    .as_ref()
+                    .map(|r| r.group_id == group_id)
+                    .unwrap_or(false)
+                {
+                    app.recording = None;
+                }
+            });
+            repaint_group(group_id);
         }
         GRP_CMD_EDIT_CSS => {
             let css_path = LayoutConfig::css_path();
@@ -1469,9 +1808,7 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             });
             repaint_group(group_id);
         }
-        GRP_CMD_NEW_GROUP => {
-            create_new_group_and_edit();
-        }
+        GRP_CMD_NEW_GROUP => create_new_group_and_edit(),
         GRP_CMD_DELETE => {
             let deleted = with_app(|app| {
                 let ok = app.config.delete_group(group_id);
@@ -1485,6 +1822,35 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
                 rebuild_all_group_windows();
             }
         }
+        c if (GRP_CMD_SIDE_BASE..GRP_CMD_SIDE_BASE + HeaderSide::ALL.len() as u32).contains(&c) => {
+            let side = HeaderSide::ALL[(c - GRP_CMD_SIDE_BASE) as usize];
+            with_app(|app| {
+                if let Some(g) = app.config.get_group_mut(group_id) {
+                    g.header_side = side;
+                    if !g.animation_locked {
+                        g.collapse_direction = side.natural_collapse_direction();
+                        g.closed_rect = None;
+                    }
+                    let _ = app.config.save();
+                }
+            });
+            repaint_group(group_id);
+        }
+        c if (GRP_CMD_LABEL_BASE..GRP_CMD_LABEL_BASE + HeaderLabelMode::ALL.len() as u32)
+            .contains(&c) =>
+        {
+            let mode = HeaderLabelMode::ALL[(c - GRP_CMD_LABEL_BASE) as usize];
+            with_app(|app| {
+                if let Some(g) = app.config.get_group_mut(group_id) {
+                    g.header_label_mode = mode;
+                    if !g.animation_locked {
+                        g.closed_rect = None;
+                    }
+                    let _ = app.config.save();
+                }
+            });
+            repaint_group(group_id);
+        }
         c if (GRP_CMD_DIR_BASE..GRP_CMD_DIR_BASE + CollapseDirection::ALL.len() as u32)
             .contains(&c) =>
         {
@@ -1492,6 +1858,7 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             with_app(|app| {
                 if let Some(g) = app.config.get_group_mut(group_id) {
                     g.collapse_direction = dir;
+                    g.closed_rect = None;
                     let _ = app.config.save();
                 }
             });
@@ -1547,7 +1914,10 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
             with_app(|app| {
                 if let Some(g) = app.config.get_group_mut(group_id) {
                     g.style.border_width = Some(bw);
-                    if bw > 0.0 && g.color == GroupColor::Transparent && g.style.border_color.is_none() {
+                    if bw > 0.0
+                        && g.color == GroupColor::Transparent
+                        && g.style.border_color.is_none()
+                    {
                         g.style.border_color = Some([255, 255, 255, 90]);
                     }
                     let _ = app.config.save();
@@ -1581,6 +1951,145 @@ unsafe fn show_group_context_menu(hwnd: HWND, group_id: u64, screen_x: i32, scre
     }
 }
 
+unsafe fn show_subfolder_context_menu(
+    hwnd: HWND,
+    group_id: u64,
+    folder_idx: usize,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    let info = with_app(|app| {
+        let path = app.windows.get(&group_id)?.folder_path.clone();
+        let g = app.config.get_group(group_id)?;
+        let (sfs, _) = g.entries_at(&path)?;
+        let sf = sfs.get(folder_idx)?;
+        Some((path, sf.id, sf.name.clone(), sf.custom_icon.is_some()))
+    })
+    .flatten();
+
+    let Some((folder_path, folder_id, folder_name, has_custom_icon)) = info else {
+        return;
+    };
+
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+
+    append_menu_item(menu, SUB_CMD_OPEN, "Abrir subpasta", false, true);
+    append_menu_item(menu, SUB_CMD_RENAME, "Renomear subpasta", false, true);
+    append_menu_item(menu, SUB_CMD_NEW_CHILD, "+ Criar subpasta dentro", false, true);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    append_menu_item(menu, SUB_CMD_PICK_ICON, "Trocar ícone da subpasta...", false, true);
+    append_menu_item(
+        menu,
+        SUB_CMD_RESET_ICON,
+        "Restaurar ícone padrão",
+        false,
+        has_custom_icon,
+    );
+    if !folder_path.is_empty() {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_menu_item(menu, SUB_CMD_MOVE_UP, "↑ Mover para pasta pai", false, true);
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    append_menu_item(menu, SUB_CMD_DELETE, "Excluir subpasta", false, true);
+
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenuEx(
+        menu,
+        (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0,
+        screen_x,
+        screen_y,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+    let _ = DestroyMenu(menu);
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+
+    match cmd {
+        SUB_CMD_OPEN => {
+            with_app(|app| {
+                if let Some(ui) = app.windows.get_mut(&group_id) {
+                    ui.folder_path.push(folder_id);
+                    ui.scroll_offset = 0;
+                    ui.selected_entry = None;
+                }
+            });
+            repaint_group(group_id);
+        }
+        SUB_CMD_RENAME => {
+            with_app(|app| {
+                app.editing = Some(EditingState {
+                    group_id,
+                    target: EditTarget::Subfolder {
+                        folder_path: folder_path.clone(),
+                        folder_id,
+                        folder_idx,
+                    },
+                    buffer: folder_name,
+                });
+            });
+            repaint_group(group_id);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        }
+        SUB_CMD_NEW_CHILD => {
+            let mut child_path = folder_path;
+            child_path.push(folder_id);
+            create_subfolder_and_edit(group_id, child_path);
+        }
+        SUB_CMD_PICK_ICON => {
+            if let Some(path) =
+                pick_icon_file(hwnd, &format!("Trocar ícone da subpasta {folder_name}"))
+            {
+                let pstr = path.to_string_lossy().to_string();
+                with_app(|app| {
+                    app.config
+                        .set_subfolder_icon(group_id, &folder_path, folder_id, Some(pstr));
+                    let _ = app.config.save();
+                });
+                repaint_group(group_id);
+            }
+        }
+        SUB_CMD_RESET_ICON => {
+            with_app(|app| {
+                app.config
+                    .set_subfolder_icon(group_id, &folder_path, folder_id, None);
+                let _ = app.config.save();
+            });
+            repaint_group(group_id);
+        }
+        SUB_CMD_MOVE_UP => {
+            if !folder_path.is_empty() {
+                let mut parent = folder_path.clone();
+                parent.pop();
+                with_app(|app| {
+                    if app.config.move_subfolder_nested(
+                        folder_id,
+                        group_id,
+                        &folder_path,
+                        group_id,
+                        &parent,
+                    ) {
+                        let _ = app.config.save();
+                    }
+                });
+                repaint_group(group_id);
+            }
+        }
+        SUB_CMD_DELETE => {
+            with_app(|app| {
+                if app.config.delete_subfolder(group_id, &folder_path, folder_id) {
+                    let _ = app.config.save();
+                }
+            });
+            repaint_group(group_id);
+        }
+        _ => {}
+    }
+}
+
 unsafe fn show_item_context_menu(
     hwnd: HWND,
     group_id: u64,
@@ -1589,10 +2098,14 @@ unsafe fn show_item_context_menu(
     screen_y: i32,
 ) {
     let info = with_app(|app| {
+        let folder_path = app.windows.get(&group_id)?.folder_path.clone();
         let g = app.config.get_group(group_id)?;
-        let key = g.items.get(item_idx)?.clone();
+        let (subfolders, folder_items) = g.entries_at(&folder_path)?;
+        let key = folder_items.get(item_idx)?.clone();
         let item = app.items.get(&key)?.clone();
         let has_custom = app.config.custom_icons.contains_key(&key);
+        let sibling_subfolders: Vec<(u64, String)> =
+            subfolders.iter().map(|f| (f.id, f.name.clone())).collect();
         let other_groups: Vec<(u64, String)> = if group_id == ALL_ICONS_GROUP_ID {
             Vec::new()
         } else {
@@ -1603,11 +2116,19 @@ unsafe fn show_item_context_menu(
                 .map(|og| (og.id, og.title.clone()))
                 .collect()
         };
-        Some((key, item, has_custom, other_groups))
+        Some((
+            folder_path,
+            key,
+            item,
+            has_custom,
+            sibling_subfolders,
+            other_groups,
+        ))
     })
     .flatten();
 
-    let Some((item_key, item, has_custom, other_groups)) = info else {
+    let Some((folder_path, item_key, item, has_custom, sibling_subfolders, other_groups)) = info
+    else {
         return;
     };
 
@@ -1633,11 +2154,34 @@ unsafe fn show_item_context_menu(
         has_custom,
     );
 
-    if !other_groups.is_empty() {
+    if !folder_path.is_empty() || !sibling_subfolders.is_empty() || !other_groups.is_empty() {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+
+    if !folder_path.is_empty() {
+        append_menu_item(menu, ITEM_CMD_MOVE_UP, "↑ Subir para pasta pai", false, true);
+    }
+
+    if !sibling_subfolders.is_empty() {
+        if let Ok(sub_menu) = CreatePopupMenu() {
+            for (i, (_, name)) in sibling_subfolders.iter().enumerate() {
+                append_menu_item(sub_menu, ITEM_CMD_MOVE_SUB_BASE + i as u32, name, false, true);
+            }
+            let label = str_to_wide_null("Mover para subpasta");
+            let _ = AppendMenuW(menu, MF_POPUP, sub_menu.0 as usize, PCWSTR(label.as_ptr()));
+        }
+    }
+
+    if !other_groups.is_empty() {
         if let Ok(move_menu) = CreatePopupMenu() {
             for (i, (_, title)) in other_groups.iter().enumerate() {
-                append_menu_item(move_menu, ITEM_CMD_MOVE_BASE + i as u32, title, false, true);
+                append_menu_item(
+                    move_menu,
+                    ITEM_CMD_MOVE_GRP_BASE + i as u32,
+                    title,
+                    false,
+                    true,
+                );
             }
             let label = str_to_wide_null("Mover para grupo");
             let _ = AppendMenuW(menu, MF_POPUP, move_menu.0 as usize, PCWSTR(label.as_ptr()));
@@ -1677,12 +2221,64 @@ unsafe fn show_item_context_menu(
             });
             repaint_all_groups();
         }
-        c if c >= ITEM_CMD_MOVE_BASE
-            && ((c - ITEM_CMD_MOVE_BASE) as usize) < other_groups.len() =>
+        ITEM_CMD_MOVE_UP => {
+            if !folder_path.is_empty() {
+                let mut parent = folder_path.clone();
+                parent.pop();
+                with_app(|app| {
+                    if app.config.move_item_nested(
+                        &item_key,
+                        group_id,
+                        &folder_path,
+                        group_id,
+                        &parent,
+                        None,
+                    ) {
+                        let _ = app.config.save();
+                    }
+                });
+                repaint_group(group_id);
+            }
+        }
+        c if (ITEM_CMD_MOVE_SUB_BASE
+            ..ITEM_CMD_MOVE_SUB_BASE + sibling_subfolders.len() as u32)
+            .contains(&c) =>
         {
-            let target_id = other_groups[(c - ITEM_CMD_MOVE_BASE) as usize].0;
+            let target_sf_id = sibling_subfolders[(c - ITEM_CMD_MOVE_SUB_BASE) as usize].0;
+            let mut dst_path = folder_path.clone();
+            dst_path.push(target_sf_id);
             with_app(|app| {
-                if app.config.move_item(&item_key, group_id, target_id, None) {
+                if app.config.move_item_nested(
+                    &item_key,
+                    group_id,
+                    &folder_path,
+                    group_id,
+                    &dst_path,
+                    None,
+                ) {
+                    let _ = app.config.save();
+                }
+            });
+            repaint_group(group_id);
+        }
+        c if (ITEM_CMD_MOVE_GRP_BASE..ITEM_CMD_MOVE_GRP_BASE + other_groups.len() as u32)
+            .contains(&c) =>
+        {
+            let target_id = other_groups[(c - ITEM_CMD_MOVE_GRP_BASE) as usize].0;
+            with_app(|app| {
+                let dst_path = app
+                    .windows
+                    .get(&target_id)
+                    .map(|u| u.folder_path.clone())
+                    .unwrap_or_default();
+                if app.config.move_item_nested(
+                    &item_key,
+                    group_id,
+                    &folder_path,
+                    target_id,
+                    &dst_path,
+                    None,
+                ) {
                     let _ = app.config.save();
                 }
             });
@@ -1715,12 +2311,17 @@ fn toggle_collapse(group_id: u64) {
     let max_h = work_area_max_h();
     let now = Instant::now();
     let anim_info = with_app(|app| {
+        let folder_path = app
+            .windows
+            .get(&group_id)
+            .map(|u| u.folder_path.clone())
+            .unwrap_or_default();
         let from_rect = if let Some(existing) = app.anims.get(&group_id) {
             existing.sample(now).0
         } else {
             let g = app.config.get_group(group_id)?;
             let style = app.stylesheet.resolve_for_group(g);
-            target_rect(g, &style, max_h)
+            target_rect(g, &folder_path, &style, max_h)
         };
 
         let g = app.config.get_group_mut(group_id)?;
@@ -1728,7 +2329,7 @@ fn toggle_collapse(group_id: u64) {
         let opening = !g.collapsed;
         let g_clone = g.clone();
         let style = app.stylesheet.resolve_for_group(&g_clone);
-        let to_rect = target_rect(&g_clone, &style, max_h);
+        let to_rect = target_rect(&g_clone, &folder_path, &style, max_h);
         let _ = app.config.save();
         if let Some(ui) = app.windows.get_mut(&group_id) {
             ui.scroll_offset = 0;
@@ -1748,9 +2349,27 @@ fn finish_editing(commit: bool) {
         if commit {
             let trimmed = edit.buffer.trim();
             if !trimmed.is_empty() {
-                if let Some(g) = app.config.get_group_mut(edit.group_id) {
-                    g.title = trimmed.to_string();
-                    let _ = app.config.save();
+                match edit.target {
+                    EditTarget::GroupTitle => {
+                        if let Some(g) = app.config.get_group_mut(edit.group_id) {
+                            g.title = trimmed.to_string();
+                            let _ = app.config.save();
+                        }
+                    }
+                    EditTarget::Subfolder {
+                        folder_path,
+                        folder_id,
+                        ..
+                    } => {
+                        if app.config.rename_subfolder(
+                            edit.group_id,
+                            &folder_path,
+                            folder_id,
+                            trimmed.to_string(),
+                        ) {
+                            let _ = app.config.save();
+                        }
+                    }
                 }
             }
         }
@@ -1783,8 +2402,13 @@ fn find_group_under_screen_point(sx: i32, sy: i32) -> Option<(u64, i32, i32)> {
     let max_h = work_area_max_h();
     with_app(|app| {
         for g in app.config.active_groups().into_iter().rev() {
+            let folder_path = app
+                .windows
+                .get(&g.id)
+                .map(|u| u.folder_path.as_slice())
+                .unwrap_or(&[]);
             let style = app.stylesheet.resolve_for_group(g);
-            let (gx, gy, gw, gh) = target_rect(g, &style, max_h);
+            let (gx, gy, gw, gh) = target_rect(g, folder_path, &style, max_h);
             if sx >= gx && sx < gx + gw && sy >= gy && sy < gy + gh {
                 return Some((g.id, sx - gx, sy - gy));
             }
@@ -1811,15 +2435,22 @@ unsafe extern "system" fn group_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => {
-            let is_editing = with_app(|app| {
+            let needs_focus = with_app(|app| {
                 let gid = app.hwnd_to_group.get(&(hwnd.0 as isize)).copied();
-                app.editing
+                let editing = app
+                    .editing
                     .as_ref()
                     .map(|e| Some(e.group_id) == gid)
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                let recording = app
+                    .recording
+                    .as_ref()
+                    .map(|r| Some(r.group_id) == gid)
+                    .unwrap_or(false);
+                editing || recording
             })
             .unwrap_or(false);
-            return LRESULT(if is_editing {
+            return LRESULT(if needs_focus {
                 MA_ACTIVATE as isize
             } else {
                 MA_NOACTIVATE as isize
@@ -1835,23 +2466,37 @@ unsafe extern "system" fn group_wnd_proc(
 
     match msg {
         WM_SETCURSOR => {
-            let zone = with_app(|app| {
-                let locked = app.config.locked;
+            let (zone, can_move, can_resize) = with_app(|app| {
+                let g = app.config.get_group(group_id);
+                let anim_locked = g.map(|x| x.animation_locked).unwrap_or(false);
+                let is_rec = app
+                    .recording
+                    .as_ref()
+                    .map(|r| r.group_id == group_id)
+                    .unwrap_or(false);
+                let move_ok = is_rec || (!app.config.locked && !anim_locked);
+                let resize_ok = move_ok;
                 let z = app
                     .windows
                     .get(&group_id)
                     .map(|u| u.hover_zone)
                     .unwrap_or(HitZone::Outside);
-                (z, locked)
+                (z, move_ok, resize_ok)
             })
-            .unwrap_or((HitZone::Outside, false));
+            .unwrap_or((HitZone::Outside, false, false));
 
             let cursor_id = match zone {
-                (HitZone::CollapseButton | HitZone::MenuButton | HitZone::Item(_), _) => IDC_HAND,
-                (HitZone::ResizeCorner, false) => IDC_SIZENWSE,
-                (HitZone::ResizeRight, false) => IDC_SIZEWE,
-                (HitZone::ResizeBottom, false) => IDC_SIZENS,
-                (HitZone::Header, false) => IDC_SIZEALL,
+                HitZone::CollapseButton
+                | HitZone::MenuButton
+                | HitZone::BackButton
+                | HitZone::SaveAnimButton
+                | HitZone::Item(_)
+                | HitZone::Subfolder(_) => IDC_HAND,
+                HitZone::ResizeCorner if can_resize => IDC_SIZENWSE,
+                HitZone::ResizeRight if can_resize => IDC_SIZEWE,
+                HitZone::ResizeBottom if can_resize => IDC_SIZENS,
+                HitZone::Header if can_move => IDC_SIZEALL,
+                HitZone::Header => IDC_HAND,
                 _ => IDC_ARROW,
             };
             if let Ok(c) = LoadCursorW(None, cursor_id) {
@@ -1891,14 +2536,32 @@ unsafe extern "system" fn group_wnd_proc(
                 match drag {
                     DragOp::MoveGroup {
                         group_id: gid,
+                        editing_closed_rect,
                         start_cursor,
                         start_pos,
                     } => {
                         with_app(|app| {
                             let snap = app.config.snap_to_grid;
+                            let nx = snap_value(start_pos.0 + (pt.x - start_cursor.0), snap);
+                            let ny = snap_value(start_pos.1 + (pt.y - start_cursor.1), snap);
                             if let Some(g) = app.config.get_group_mut(gid) {
-                                g.x = snap_value(start_pos.0 + (pt.x - start_cursor.0), snap);
-                                g.y = snap_value(start_pos.1 + (pt.y - start_cursor.1), snap);
+                                if editing_closed_rect {
+                                    if let Some(ref mut cr) = g.closed_rect {
+                                        cr.0 = nx;
+                                        cr.1 = ny;
+                                    }
+                                } else {
+                                    let dx = nx - g.x;
+                                    let dy = ny - g.y;
+                                    g.x = nx;
+                                    g.y = ny;
+                                    if let Some(ref mut cr) = g.closed_rect {
+                                        if !g.animation_locked {
+                                            cr.0 += dx;
+                                            cr.1 += dy;
+                                        }
+                                    }
+                                }
                             }
                         });
                         repaint_group(gid);
@@ -1906,87 +2569,122 @@ unsafe extern "system" fn group_wnd_proc(
                     }
                     DragOp::ResizeGroup {
                         group_id: gid,
+                        editing_closed_rect,
                         mode,
                         start_cursor,
                         start_size,
                     } => {
                         with_app(|app| {
                             let snap = app.config.snap_to_grid;
+                            let folder_path = app
+                                .windows
+                                .get(&gid)
+                                .map(|u| u.folder_path.clone())
+                                .unwrap_or_default();
                             let Some(g) = app.config.get_group_mut(gid) else {
                                 return;
                             };
                             let dx = pt.x - start_cursor.0;
                             let dy = pt.y - start_cursor.1;
-                            if matches!(mode, HitZone::ResizeCorner | HitZone::ResizeRight) {
-                                g.width = snap_value((start_size.0 + dx).max(MIN_WIDTH), snap)
-                                    .max(MIN_WIDTH);
-                            }
-                            if matches!(mode, HitZone::ResizeCorner | HitZone::ResizeBottom) {
-                                g.show_all_icons = false;
-                                g.height = snap_value((start_size.1 + dy).max(MIN_HEIGHT), snap)
-                                    .max(MIN_HEIGHT);
-                            }
-                            let g_clone = g.clone();
-                            let style = app.stylesheet.resolve_for_group(&g_clone);
-                            let ms = max_scroll(&g_clone, &style, max_h);
-                            if let Some(ui) = app.windows.get_mut(&gid) {
-                                ui.scroll_offset = ui.scroll_offset.min(ms);
+                            if editing_closed_rect {
+                                if let Some(ref mut cr) = g.closed_rect {
+                                    if matches!(mode, HitZone::ResizeCorner | HitZone::ResizeRight)
+                                    {
+                                        cr.2 = snap_value((start_size.0 + dx).max(MIN_WIDTH), snap)
+                                            .max(MIN_WIDTH);
+                                    }
+                                    if matches!(
+                                        mode,
+                                        HitZone::ResizeCorner | HitZone::ResizeBottom
+                                    ) {
+                                        cr.3 =
+                                            snap_value((start_size.1 + dy).max(HEADER_HEIGHT), snap)
+                                                .max(HEADER_HEIGHT);
+                                    }
+                                }
+                            } else {
+                                if matches!(mode, HitZone::ResizeCorner | HitZone::ResizeRight) {
+                                    g.width = snap_value(
+                                        (start_size.0 + dx).max(MIN_EXPANDED_WIDTH),
+                                        snap,
+                                    )
+                                    .max(MIN_EXPANDED_WIDTH);
+                                }
+                                if matches!(mode, HitZone::ResizeCorner | HitZone::ResizeBottom) {
+                                    g.show_all_icons = false;
+                                    g.height =
+                                        snap_value((start_size.1 + dy).max(MIN_HEIGHT), snap)
+                                            .max(MIN_HEIGHT);
+                                }
+                                let g_clone = g.clone();
+                                let style = app.stylesheet.resolve_for_group(&g_clone);
+                                let ms = max_scroll(&g_clone, &folder_path, &style, max_h);
+                                if let Some(ui) = app.windows.get_mut(&gid) {
+                                    ui.scroll_offset = ui.scroll_offset.min(ms);
+                                }
                             }
                         });
                         repaint_group(gid);
                         return LRESULT(0);
                     }
-                    DragOp::DragItemPending {
+                    DragOp::DragEntryPending {
                         group_id: gid,
-                        item_index,
-                        item_key,
+                        from_path,
+                        payload,
                         start_cursor,
                     } => {
                         let dist = (pt.x - start_cursor.0).abs() + (pt.y - start_cursor.1).abs();
                         if dist >= 8 {
                             with_app(|app| {
-                                app.drag = Some(DragOp::DragItemActive {
+                                app.drag = Some(DragOp::DragEntryActive {
                                     from_group_id: gid,
-                                    item_index,
-                                    item_key,
+                                    from_path,
+                                    payload,
                                     target_group_id: Some(gid),
-                                    target_slot: Some(item_index),
+                                    target_kind: None,
                                 });
                             });
                             repaint_group(gid);
                         }
                         return LRESULT(0);
                     }
-                    DragOp::DragItemActive {
+                    DragOp::DragEntryActive {
                         from_group_id,
-                        item_index,
-                        item_key,
+                        from_path,
+                        payload,
                         target_group_id: prev_target,
-                        target_slot: prev_slot,
+                        target_kind: prev_kind,
                     } => {
                         let hit = find_group_under_screen_point(pt.x, pt.y);
-                        let (new_target, new_slot) = if let Some((tid, rx, ry)) = hit {
-                            let slot = with_app(|app| {
+                        let (new_target, new_kind) = if let Some((tid, rx, ry)) = hit {
+                            let kind = with_app(|app| {
                                 let g = app.config.get_group(tid)?;
                                 let style = app.stylesheet.resolve_for_group(g);
-                                let scroll =
-                                    app.windows.get(&tid).map(|u| u.scroll_offset).unwrap_or(0);
-                                Some(drop_slot_at(g, &style, rx, ry, scroll))
+                                let ui = app.windows.get(&tid)?;
+                                Some(drop_target_at(
+                                    g,
+                                    &ui.folder_path,
+                                    &style,
+                                    max_h,
+                                    rx,
+                                    ry,
+                                    ui.scroll_offset,
+                                ))
                             })
                             .flatten();
-                            (Some(tid), slot)
+                            (Some(tid), kind)
                         } else {
                             (None, None)
                         };
 
-                        if new_target != prev_target || new_slot != prev_slot {
+                        if new_target != prev_target || new_kind != prev_kind {
                             with_app(|app| {
-                                app.drag = Some(DragOp::DragItemActive {
+                                app.drag = Some(DragOp::DragEntryActive {
                                     from_group_id,
-                                    item_index,
-                                    item_key,
+                                    from_path,
+                                    payload,
                                     target_group_id: new_target,
-                                    target_slot: new_slot,
+                                    target_kind: new_kind,
                                 });
                             });
                             if let Some(old_id) = prev_target {
@@ -2005,8 +2703,23 @@ unsafe extern "system" fn group_wnd_proc(
                 let locked = app.config.locked;
                 let g = app.config.get_group(group_id)?.clone();
                 let style = app.stylesheet.resolve_for_group(&g);
+                let is_rec = app
+                    .recording
+                    .as_ref()
+                    .map(|r| r.group_id == group_id)
+                    .unwrap_or(false);
                 let ui = app.windows.get_mut(&group_id)?;
-                let zone = hit_test(&g, &style, max_h, lx, ly, ui.scroll_offset, locked);
+                let zone = hit_test(
+                    &g,
+                    &ui.folder_path,
+                    &style,
+                    max_h,
+                    lx,
+                    ly,
+                    ui.scroll_offset,
+                    locked,
+                    is_rec,
+                );
                 if ui.hover_zone != zone {
                     ui.hover_zone = zone;
                     return Some(true);
@@ -2051,48 +2764,117 @@ unsafe extern "system" fn group_wnd_proc(
                 let locked = app.config.locked;
                 let g = app.config.get_group(group_id)?.clone();
                 let style = app.stylesheet.resolve_for_group(&g);
+                let rec_phase = app
+                    .recording
+                    .as_ref()
+                    .filter(|r| r.group_id == group_id)
+                    .map(|r| r.phase);
+                let is_rec = rec_phase.is_some();
+                let editing_closed = rec_phase == Some(RecordingPhase::ClosedBefore);
+                let can_move_resize = is_rec || (!locked && !g.animation_locked);
+
                 let ui = app.windows.get_mut(&group_id)?;
-                let zone = hit_test(&g, &style, max_h, lx, ly, ui.scroll_offset, locked);
+                let folder_path = ui.folder_path.clone();
+                let zone = hit_test(
+                    &g,
+                    &folder_path,
+                    &style,
+                    max_h,
+                    lx,
+                    ly,
+                    ui.scroll_offset,
+                    locked,
+                    is_rec,
+                );
                 ui.hover_zone = zone;
 
                 match zone {
+                    HitZone::SaveAnimButton => Some("save_anim"),
+                    HitZone::BackButton => {
+                        ui.folder_path.pop();
+                        ui.scroll_offset = 0;
+                        ui.selected_entry = None;
+                        Some("repaint")
+                    }
                     HitZone::CollapseButton => Some("collapse"),
                     HitZone::MenuButton => Some("menu"),
-                    HitZone::Header if !locked => {
+                    HitZone::Header if can_move_resize => {
+                        let start_pos = if editing_closed {
+                            let cr = g
+                                .closed_rect
+                                .unwrap_or_else(|| collapsed_rect(&g, &folder_path, &style, max_h));
+                            (cr.0, cr.1)
+                        } else {
+                            (g.x, g.y)
+                        };
                         app.drag = Some(DragOp::MoveGroup {
                             group_id,
+                            editing_closed_rect: editing_closed,
                             start_cursor: (pt.x, pt.y),
-                            start_pos: (g.x, g.y),
+                            start_pos,
                         });
                         Some("capture")
+                    }
+                    HitZone::Header if g.animation_locked => {
+                        // When animation is locked, a single click on the header smoothly opens/closes!
+                        Some("collapse")
                     }
                     HitZone::ResizeCorner | HitZone::ResizeRight | HitZone::ResizeBottom
-                        if !locked =>
+                        if can_move_resize =>
                     {
-                        let (_, _, cur_w, cur_h) = target_rect(&g, &style, max_h);
+                        let cur_r = if editing_closed {
+                            g.closed_rect
+                                .unwrap_or_else(|| collapsed_rect(&g, &folder_path, &style, max_h))
+                        } else {
+                            expanded_rect(&g, &folder_path, &style, max_h)
+                        };
                         app.drag = Some(DragOp::ResizeGroup {
                             group_id,
+                            editing_closed_rect: editing_closed,
                             mode: zone,
                             start_cursor: (pt.x, pt.y),
-                            start_size: (cur_w, cur_h),
+                            start_size: (cur_r.2, cur_r.3),
                         });
                         Some("capture")
                     }
+                    HitZone::Subfolder(sf_idx) => {
+                        ui.selected_entry = Some(HitZone::Subfolder(sf_idx));
+                        if let Some((sfs, _)) = g.entries_at(&folder_path) {
+                            if let Some(sf) = sfs.get(sf_idx) {
+                                app.drag = Some(DragOp::DragEntryPending {
+                                    group_id,
+                                    from_path: folder_path,
+                                    payload: DragPayload::Subfolder {
+                                        folder_index: sf_idx,
+                                        folder_id: sf.id,
+                                    },
+                                    start_cursor: (pt.x, pt.y),
+                                });
+                                return Some("capture_repaint");
+                            }
+                        }
+                        Some("repaint")
+                    }
                     HitZone::Item(idx) => {
-                        ui.selected_index = Some(idx);
-                        if let Some(key) = g.items.get(idx).cloned() {
-                            app.drag = Some(DragOp::DragItemPending {
-                                group_id,
-                                item_index: idx,
-                                item_key: key,
-                                start_cursor: (pt.x, pt.y),
-                            });
-                            return Some("capture_repaint");
+                        ui.selected_entry = Some(HitZone::Item(idx));
+                        if let Some((_, items)) = g.entries_at(&folder_path) {
+                            if let Some(key) = items.get(idx).cloned() {
+                                app.drag = Some(DragOp::DragEntryPending {
+                                    group_id,
+                                    from_path: folder_path,
+                                    payload: DragPayload::Item {
+                                        item_index: idx,
+                                        item_key: key,
+                                    },
+                                    start_cursor: (pt.x, pt.y),
+                                });
+                                return Some("capture_repaint");
+                            }
                         }
                         Some("repaint")
                     }
                     _ => {
-                        ui.selected_index = None;
+                        ui.selected_entry = None;
                         Some("repaint")
                     }
                 }
@@ -2100,6 +2882,7 @@ unsafe extern "system" fn group_wnd_proc(
             .flatten();
 
             match action {
+                Some("save_anim") => commit_record_animation(group_id),
                 Some("collapse") => toggle_collapse(group_id),
                 Some("menu") => show_group_context_menu(hwnd, group_id, pt.x, pt.y),
                 Some("capture") => {
@@ -2124,23 +2907,72 @@ unsafe extern "system" fn group_wnd_proc(
                             let _ = app.config.save();
                         });
                     }
-                    DragOp::DragItemActive {
+                    DragOp::DragEntryActive {
                         from_group_id,
-                        item_key,
+                        from_path,
+                        payload,
                         target_group_id,
-                        target_slot,
-                        ..
+                        target_kind,
                     } => {
                         if let Some(tid) = target_group_id {
                             with_app(|app| {
-                                if app
-                                    .config
-                                    .move_item(&item_key, from_group_id, tid, target_slot)
-                                {
+                                let base_dst_path = app
+                                    .windows
+                                    .get(&tid)
+                                    .map(|u| u.folder_path.clone())
+                                    .unwrap_or_default();
+
+                                let (dst_path, insert_idx) = match target_kind {
+                                    Some(DropTargetKind::IntoSubfolder(sf_idx)) => {
+                                        let sf_id = app
+                                            .config
+                                            .get_group(tid)
+                                            .and_then(|g| g.entries_at(&base_dst_path))
+                                            .and_then(|(sfs, _)| sfs.get(sf_idx))
+                                            .map(|sf| sf.id);
+                                        if let Some(id) = sf_id {
+                                            let mut p = base_dst_path.clone();
+                                            p.push(id);
+                                            (p, None)
+                                        } else {
+                                            (base_dst_path, None)
+                                        }
+                                    }
+                                    Some(DropTargetKind::IntoParent) => {
+                                        let mut p = base_dst_path.clone();
+                                        p.pop();
+                                        (p, None)
+                                    }
+                                    Some(DropTargetKind::ItemSlot(s)) => (base_dst_path, Some(s)),
+                                    None => (base_dst_path, None),
+                                };
+
+                                let moved = match payload {
+                                    DragPayload::Item { item_key, .. } => {
+                                        app.config.move_item_nested(
+                                            &item_key,
+                                            from_group_id,
+                                            &from_path,
+                                            tid,
+                                            &dst_path,
+                                            insert_idx,
+                                        )
+                                    }
+                                    DragPayload::Subfolder { folder_id, .. } => {
+                                        app.config.move_subfolder_nested(
+                                            folder_id,
+                                            from_group_id,
+                                            &from_path,
+                                            tid,
+                                            &dst_path,
+                                        )
+                                    }
+                                };
+                                if moved {
                                     let _ = app.config.save();
                                 }
                                 if let Some(ui) = app.windows.get_mut(&from_group_id) {
-                                    ui.selected_index = None;
+                                    ui.selected_entry = None;
                                 }
                             });
                             repaint_group(from_group_id);
@@ -2151,7 +2983,7 @@ unsafe extern "system" fn group_wnd_proc(
                             repaint_group(from_group_id);
                         }
                     }
-                    DragOp::DragItemPending { .. } => {}
+                    DragOp::DragEntryPending { .. } => {}
                 }
             }
             LRESULT(0)
@@ -2164,12 +2996,37 @@ unsafe extern "system" fn group_wnd_proc(
                 let locked = app.config.locked;
                 let g = app.config.get_group(group_id)?.clone();
                 let style = app.stylesheet.resolve_for_group(&g);
-                let scroll = app.windows.get(&group_id)?.scroll_offset;
-                let zone = hit_test(&g, &style, max_h, lx, ly, scroll, locked);
+                let is_rec = app
+                    .recording
+                    .as_ref()
+                    .map(|r| r.group_id == group_id)
+                    .unwrap_or(false);
+                let ui = app.windows.get_mut(&group_id)?;
+                let folder_path = ui.folder_path.clone();
+                let zone = hit_test(
+                    &g,
+                    &folder_path,
+                    &style,
+                    max_h,
+                    lx,
+                    ly,
+                    ui.scroll_offset,
+                    locked,
+                    is_rec,
+                );
                 match zone {
-                    HitZone::Header => Some(("collapse", None)),
+                    HitZone::Header if !is_rec => Some(("collapse", None)),
+                    HitZone::Subfolder(sf_idx) => {
+                        let (sfs, _) = g.entries_at(&folder_path)?;
+                        let sf = sfs.get(sf_idx)?;
+                        ui.folder_path.push(sf.id);
+                        ui.scroll_offset = 0;
+                        ui.selected_entry = None;
+                        Some(("repaint", None))
+                    }
                     HitZone::Item(idx) => {
-                        let key = g.items.get(idx)?;
+                        let (_, items) = g.entries_at(&folder_path)?;
+                        let key = items.get(idx)?;
                         let item = app.items.get(key)?;
                         Some(("open", Some(item.path.clone())))
                     }
@@ -2180,6 +3037,7 @@ unsafe extern "system" fn group_wnd_proc(
 
             match hit {
                 Some(("collapse", _)) => toggle_collapse(group_id),
+                Some(("repaint", _)) => repaint_group(group_id),
                 Some(("open", Some(path))) => open_item(&path),
                 _ => {}
             }
@@ -2196,16 +3054,35 @@ unsafe extern "system" fn group_wnd_proc(
                 let locked = app.config.locked;
                 let g = app.config.get_group(group_id)?.clone();
                 let style = app.stylesheet.resolve_for_group(&g);
+                let is_rec = app
+                    .recording
+                    .as_ref()
+                    .map(|r| r.group_id == group_id)
+                    .unwrap_or(false);
                 let ui = app.windows.get_mut(&group_id)?;
-                let z = hit_test(&g, &style, max_h, lx, ly, ui.scroll_offset, locked);
-                if let HitZone::Item(idx) = z {
-                    ui.selected_index = Some(idx);
+                let z = hit_test(
+                    &g,
+                    &ui.folder_path,
+                    &style,
+                    max_h,
+                    lx,
+                    ly,
+                    ui.scroll_offset,
+                    locked,
+                    is_rec,
+                );
+                if matches!(z, HitZone::Item(_) | HitZone::Subfolder(_)) {
+                    ui.selected_entry = Some(z);
                 }
                 Some(z)
             })
             .flatten();
 
             match zone {
+                Some(HitZone::Subfolder(sf_idx)) => {
+                    repaint_group(group_id);
+                    show_subfolder_context_menu(hwnd, group_id, sf_idx, pt.x, pt.y);
+                }
                 Some(HitZone::Item(idx)) => {
                     repaint_group(group_id);
                     show_item_context_menu(hwnd, group_id, idx, pt.x, pt.y);
@@ -2224,8 +3101,8 @@ unsafe extern "system" fn group_wnd_proc(
             let changed = with_app(|app| {
                 let g = app.config.get_group(group_id)?.clone();
                 let style = app.stylesheet.resolve_for_group(&g);
-                let max_s = max_scroll(&g, &style, max_h);
                 let ui = app.windows.get_mut(&group_id)?;
+                let max_s = max_scroll(&g, &ui.folder_path, &style, max_h);
                 let next = (ui.scroll_offset + step).clamp(0, max_s);
                 if next != ui.scroll_offset {
                     ui.scroll_offset = next;
@@ -2242,27 +3119,73 @@ unsafe extern "system" fn group_wnd_proc(
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
-            if vk == VK_RETURN.0 {
-                finish_editing(true);
-                return LRESULT(0);
-            } else if vk == VK_ESCAPE.0 {
-                finish_editing(false);
-                return LRESULT(0);
-            } else if vk == VK_BACK.0 {
-                let updated = with_app(|app| {
-                    if let Some(ref mut edit) = app.editing {
-                        if edit.group_id == group_id {
-                            edit.buffer.pop();
-                            return true;
+            let is_editing = with_app(|app| {
+                app.editing
+                    .as_ref()
+                    .map(|e| e.group_id == group_id)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+
+            let is_recording = with_app(|app| {
+                app.recording
+                    .as_ref()
+                    .map(|r| r.group_id == group_id)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+
+            if is_editing {
+                if vk == VK_RETURN.0 {
+                    finish_editing(true);
+                    return LRESULT(0);
+                } else if vk == VK_ESCAPE.0 {
+                    finish_editing(false);
+                    return LRESULT(0);
+                } else if vk == VK_BACK.0 {
+                    let updated = with_app(|app| {
+                        if let Some(ref mut edit) = app.editing {
+                            if edit.group_id == group_id {
+                                edit.buffer.pop();
+                                return true;
+                            }
                         }
+                        false
+                    })
+                    .unwrap_or(false);
+                    if updated {
+                        repaint_group(group_id);
                     }
-                    false
-                })
-                .unwrap_or(false);
-                if updated {
-                    repaint_group(group_id);
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
+            } else if is_recording {
+                if vk == VK_RETURN.0 {
+                    commit_record_animation(group_id);
+                    return LRESULT(0);
+                } else if vk == VK_ESCAPE.0 {
+                    with_app(|app| {
+                        app.recording = None;
+                    });
+                    repaint_group(group_id);
+                    return LRESULT(0);
+                }
+            } else if vk == VK_BACK.0 {
+                // Navigate up one subfolder level with Backspace!
+                let popped = with_app(|app| {
+                    let ui = app.windows.get_mut(&group_id)?;
+                    if ui.folder_path.pop().is_some() {
+                        ui.scroll_offset = 0;
+                        ui.selected_entry = None;
+                        return Some(true);
+                    }
+                    Some(false)
+                })
+                .flatten()
+                .unwrap_or(false);
+                if popped {
+                    repaint_group(group_id);
+                    return LRESULT(0);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -2323,7 +3246,7 @@ unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
     nid.uCallbackMessage = WM_APP_TRAY;
     nid.hIcon = icon;
 
-    let tip = "DeskGrid v0.2 — Organizador de Grupos da Área de Trabalho";
+    let tip = "DeskGrid v0.3 — Organizador de Grupos da Área de Trabalho";
     for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
         nid.szTip[i] = ch;
     }
