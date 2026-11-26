@@ -273,6 +273,8 @@ pub struct VirtualFolder {
     pub id: u64,
     pub name: String,
     #[serde(default)]
+    pub expanded: bool,
+    #[serde(default)]
     pub custom_icon: Option<String>,
     #[serde(default)]
     pub items: Vec<String>,
@@ -491,6 +493,7 @@ impl Group {
         Some((&mut cur.subfolders, &mut cur.items))
     }
 
+    #[cfg(test)]
     pub fn current_folder_title(&self, folder_path: &[u64]) -> String {
         if folder_path.is_empty() {
             return self.title.clone();
@@ -510,12 +513,6 @@ impl Group {
         } else {
             format!("{} › … › {}", names[0], names[names.len() - 1])
         }
-    }
-
-    pub fn total_entries_at(&self, folder_path: &[u64]) -> usize {
-        self.entries_at(folder_path)
-            .map(|(f, i)| f.len() + i.len())
-            .unwrap_or(self.subfolders.len() + self.items.len())
     }
 }
 
@@ -910,11 +907,45 @@ impl LayoutConfig {
         subfolders.push(VirtualFolder {
             id: new_id,
             name,
+            expanded: true,
             custom_icon: None,
             items: Vec::new(),
             subfolders: Vec::new(),
         });
         Some(new_id)
+    }
+
+    pub fn toggle_subfolder_expanded(
+        &mut self,
+        group_id: u64,
+        parent_path: &[u64],
+        folder_id: u64,
+    ) -> Option<bool> {
+        let group = self.get_group_mut(group_id)?;
+        let (subfolders, _) = group.entries_at_mut(parent_path)?;
+        let sf = subfolders.iter_mut().find(|f| f.id == folder_id)?;
+        sf.expanded = !sf.expanded;
+        Some(sf.expanded)
+    }
+
+    pub fn set_subfolder_expanded(
+        &mut self,
+        group_id: u64,
+        parent_path: &[u64],
+        folder_id: u64,
+        expanded: bool,
+    ) -> bool {
+        let Some(group) = self.get_group_mut(group_id) else {
+            return false;
+        };
+        let Some((subfolders, _)) = group.entries_at_mut(parent_path) else {
+            return false;
+        };
+        if let Some(sf) = subfolders.iter_mut().find(|f| f.id == folder_id) {
+            sf.expanded = expanded;
+            return true;
+        }
+        false
     }
 
     pub fn rename_subfolder(

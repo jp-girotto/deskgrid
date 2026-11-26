@@ -22,42 +22,77 @@ pub const RESIZE_GRIP: i32 = 16;
 pub const COLLAPSED_SIDE_W: i32 = 172;
 pub const COLLAPSED_CENTER_W: i32 = 196;
 
+pub const SUBFOLDER_HEADER_H: i32 = 34;
+pub const SUBFOLDER_GAP: i32 = 6;
+pub const SUBFOLDER_PAD: i32 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordingPhase {
     ClosedBefore,
     OpenAfter,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitZone {
     Header,
-    BackButton,
     CollapseButton,
     MenuButton,
     SaveAnimButton,
     ResizeCorner,
     ResizeRight,
     ResizeBottom,
-    Subfolder(usize),
-    Item(usize),
+    SubfolderHeader(u64),
+    Item(String),
     Body,
     Outside,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropTarget {
+    pub folder_path: Vec<u64>,
+    pub insert_index: Option<usize>,
+    pub highlight_folder_id: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderBox {
+    pub folder_id: u64,
+    pub full_path: Vec<u64>,
+    pub name: String,
+    pub custom_icon: Option<String>,
+    pub expanded: bool,
+    pub total_entries: usize,
+    pub is_empty: bool,
+    pub outer_rect: (i32, i32, i32, i32),
+    pub header_rect: (i32, i32, i32, i32),
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemSlot {
+    pub folder_path: Vec<u64>,
+    pub item_index: usize,
+    pub item_key: String,
+    pub rect: (i32, i32, i32, i32),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BodyLayout {
+    pub total_content_h: i32,
+    pub folders: Vec<FolderBox>,
+    pub items: Vec<ItemSlot>,
+}
+
 pub struct RenderState<'a> {
-    pub folder_path: &'a [u64],
-    pub hover_zone: HitZone,
+    pub hover_zone: &'a HitZone,
     pub is_hovered_any: bool,
-    pub selected_entry: Option<HitZone>,
-    pub dragging_entry: Option<HitZone>,
+    pub selected_entry: Option<&'a HitZone>,
+    pub dragging_entry: Option<&'a HitZone>,
     pub is_drag_target: bool,
-    pub drop_slot: Option<usize>,
-    pub drop_into_folder: Option<usize>,
-    pub drop_into_parent: bool,
+    pub drop_target: Option<&'a DropTarget>,
     pub scroll_offset: i32,
     pub locked: bool,
     pub editing_text: Option<&'a str>,
-    pub editing_subfolder_idx: Option<usize>,
+    pub editing_subfolder_id: Option<u64>,
     pub override_size: Option<(i32, i32)>,
     pub content_alpha: f32,
     pub recording: Option<RecordingPhase>,
@@ -106,7 +141,6 @@ pub struct PanelLayout {
     pub body: (i32, i32, i32, i32),
     pub collapse_btn: (i32, i32, i32, i32),
     pub menu_btn: (i32, i32, i32, i32),
-    pub back_btn: Option<(i32, i32, i32, i32)>,
     pub save_btn: Option<(i32, i32, i32, i32)>,
     pub has_body: bool,
 }
@@ -118,13 +152,7 @@ pub fn side_header_width(label_mode: HeaderLabelMode) -> i32 {
     }
 }
 
-pub fn compute_layout(
-    group: &Group,
-    w: i32,
-    h: i32,
-    has_parent_folder: bool,
-    is_recording: bool,
-) -> PanelLayout {
+pub fn compute_layout(group: &Group, w: i32, h: i32, is_recording: bool) -> PanelLayout {
     let btn = 24;
     match group.header_side {
         HeaderSide::Top | HeaderSide::Bottom => {
@@ -150,18 +178,12 @@ pub fn compute_layout(
             } else {
                 None
             };
-            let back_btn = if has_parent_folder && has_body {
-                Some((8, btn_y, btn, btn))
-            } else {
-                None
-            };
 
             PanelLayout {
                 header: (0, hy, w, hh),
                 body: (0, by, w, bh),
                 collapse_btn,
                 menu_btn,
-                back_btn,
                 save_btn,
                 has_body,
             }
@@ -194,7 +216,6 @@ pub fn compute_layout(
                 };
                 (mb, cb, sb)
             } else {
-                // Slim icon-only side bar: stack buttons neatly at bottom
                 let cx = hx + (hw - btn) / 2;
                 let cb_y = (h - btn - 6).max(4);
                 let mb_y = (cb_y - btn - 4).max(4);
@@ -206,18 +227,11 @@ pub fn compute_layout(
                 ((cx, mb_y, btn, btn), (cx, cb_y, btn, btn), sb)
             };
 
-            let back_btn = if has_parent_folder && has_body {
-                Some((hx + (hw - btn) / 2, 8, btn, btn))
-            } else {
-                None
-            };
-
             PanelLayout {
                 header: (hx, 0, hw, h),
                 body: (bx, 0, bw, h),
                 collapse_btn,
                 menu_btn,
-                back_btn,
                 save_btn,
                 has_body,
             }
@@ -232,50 +246,139 @@ pub fn cell_metrics(style: &ResolvedStyle) -> (i32, i32) {
     (cell_w, cell_h)
 }
 
-pub fn grid_metrics_in_body(
-    body: (i32, i32, i32, i32),
+/// Computes the exact recursive in-place layout of all subfolders and items inside `body`.
+pub fn compute_body_layout(
+    group: &Group,
     style: &ResolvedStyle,
-) -> (i32, i32, i32, i32) {
-    let (base_w, cell_h) = cell_metrics(style);
-    let pad_x = style.padding.clamp(0, 32);
-    let usable_w = (body.2 - pad_x * 2).max(base_w);
-    let cols = (usable_w / base_w).max(1);
-    let cell_w = usable_w / cols;
-    let start_x = body.0 + pad_x + (usable_w - cell_w * cols) / 2;
-    (cols, cell_w, cell_h, start_x)
+    body: (i32, i32, i32, i32),
+    scroll_offset: i32,
+) -> BodyLayout {
+    let mut out = BodyLayout::default();
+    let pad_x = style.padding.clamp(4, 28);
+    let x = body.0 + pad_x;
+    let avail_w = (body.2 - pad_x * 2).max(80);
+    let start_y = body.1 + PADDING_Y - scroll_offset;
+
+    let end_y = layout_level(
+        &group.subfolders,
+        &group.items,
+        &[],
+        x,
+        start_y,
+        avail_w,
+        style,
+        &mut out,
+    );
+
+    out.total_content_h = (end_y - start_y) + PADDING_Y * 2;
+    out
 }
 
-/// Height needed to show every entry in the current folder with zero scrollbars.
-pub fn required_height_for_all(
-    group: &Group,
-    folder_path: &[u64],
+#[allow(clippy::too_many_arguments)]
+fn layout_level(
+    subfolders: &[VirtualFolder],
+    items: &[String],
+    parent_path: &[u64],
+    x: i32,
+    mut cur_y: i32,
+    avail_w: i32,
     style: &ResolvedStyle,
-    max_h: i32,
+    out: &mut BodyLayout,
 ) -> i32 {
+    // 1. Lay out inline expandable subfolders first
+    for sf in subfolders {
+        let mut full_path = parent_path.to_vec();
+        full_path.push(sf.id);
+
+        let header_rect = (x, cur_y, avail_w, SUBFOLDER_HEADER_H);
+        let box_idx = out.folders.len();
+        out.folders.push(FolderBox {
+            folder_id: sf.id,
+            full_path: full_path.clone(),
+            name: sf.name.clone(),
+            custom_icon: sf.custom_icon.clone(),
+            expanded: sf.expanded,
+            total_entries: sf.total_entries(),
+            is_empty: sf.items.is_empty() && sf.subfolders.is_empty(),
+            outer_rect: header_rect,
+            header_rect,
+        });
+
+        if sf.expanded {
+            let inner_x = x + SUBFOLDER_PAD;
+            let inner_w = (avail_w - SUBFOLDER_PAD * 2).max(76);
+            let inner_start_y = cur_y + SUBFOLDER_HEADER_H + 6;
+            let inner_end_y = if sf.subfolders.is_empty() && sf.items.is_empty() {
+                inner_start_y + 34
+            } else {
+                layout_level(
+                    &sf.subfolders,
+                    &sf.items,
+                    &full_path,
+                    inner_x,
+                    inner_start_y,
+                    inner_w,
+                    style,
+                    out,
+                )
+            };
+            let outer_h = (inner_end_y - cur_y) + 8;
+            out.folders[box_idx].outer_rect = (x, cur_y, avail_w, outer_h);
+            cur_y += outer_h + SUBFOLDER_GAP;
+        } else {
+            cur_y += SUBFOLDER_HEADER_H + SUBFOLDER_GAP;
+        }
+    }
+
+    // 2. Lay out desktop items at this folder level in a balanced grid
+    if !items.is_empty() {
+        if !subfolders.is_empty() {
+            cur_y += 2;
+        }
+        let (base_w, cell_h) = cell_metrics(style);
+        let cols = (avail_w / base_w).max(1);
+        let cell_w = avail_w / cols;
+        let start_x = x + (avail_w - cell_w * cols) / 2;
+
+        for (idx, key) in items.iter().enumerate() {
+            let col = (idx as i32) % cols;
+            let row = (idx as i32) / cols;
+            let ix = start_x + col * cell_w;
+            let iy = cur_y + row * cell_h;
+            out.items.push(ItemSlot {
+                folder_path: parent_path.to_vec(),
+                item_index: idx,
+                item_key: key.clone(),
+                rect: (ix, iy, cell_w, cell_h),
+            });
+        }
+
+        let rows = ((items.len() as i32) + cols - 1) / cols;
+        cur_y += rows * cell_h;
+    }
+
+    cur_y
+}
+
+/// Height needed to show every expanded subfolder and icon with zero scrollbars.
+pub fn required_height_for_all(group: &Group, style: &ResolvedStyle, max_h: i32) -> i32 {
     let w = group.width.max(MIN_EXPANDED_WIDTH);
     let body_w = if group.header_side.is_vertical() {
         (w - side_header_width(group.header_label_mode)).max(80)
     } else {
         w
     };
-    let (cols, _, cell_h, _) = grid_metrics_in_body((0, 0, body_w, 0), style);
-    let count = group.total_entries_at(folder_path) as i32;
-    let rows = (count + cols - 1).max(1) / cols;
+    let layout = compute_body_layout(group, style, (0, 0, body_w, 0), 0);
     let extra_h = if group.header_side.is_vertical() {
-        PADDING_Y * 2 + 8
+        8
     } else {
-        HEADER_HEIGHT + PADDING_Y * 2 + 8
+        HEADER_HEIGHT + 8
     };
-    let needed = extra_h + rows * cell_h;
+    let needed = extra_h + layout.total_content_h.max(60);
     needed.clamp(MIN_HEIGHT, max_h.max(MIN_HEIGHT))
 }
 
-pub fn expanded_rect(
-    group: &Group,
-    folder_path: &[u64],
-    style: &ResolvedStyle,
-    max_work_h: i32,
-) -> (i32, i32, i32, i32) {
+pub fn expanded_rect(group: &Group, style: &ResolvedStyle, max_work_h: i32) -> (i32, i32, i32, i32) {
     let min_w = if group.header_side.is_vertical() {
         side_header_width(group.header_label_mode) + 96
     } else {
@@ -283,19 +386,14 @@ pub fn expanded_rect(
     };
     let w = group.width.max(min_w);
     let h = if group.show_all_icons {
-        required_height_for_all(group, folder_path, style, max_work_h)
+        required_height_for_all(group, style, max_work_h)
     } else {
         group.height.max(MIN_HEIGHT)
     };
     (group.x, group.y, w, h)
 }
 
-pub fn collapsed_rect(
-    group: &Group,
-    folder_path: &[u64],
-    style: &ResolvedStyle,
-    max_work_h: i32,
-) -> (i32, i32, i32, i32) {
+pub fn collapsed_rect(group: &Group, style: &ResolvedStyle, max_work_h: i32) -> (i32, i32, i32, i32) {
     if let Some(custom) = group.closed_rect {
         return (
             custom.0,
@@ -305,9 +403,8 @@ pub fn collapsed_rect(
         );
     }
 
-    let (ex, ey, ew, eh) = expanded_rect(group, folder_path, style, max_work_h);
+    let (ex, ey, ew, eh) = expanded_rect(group, style, max_work_h);
 
-    // Side-oriented headers naturally collapse into a slim vertical tab on their side
     if group.header_side.is_vertical() {
         let tab_w = side_header_width(group.header_label_mode).min(ew);
         let tab_h = if group.header_label_mode == HeaderLabelMode::IconOnly {
@@ -345,44 +442,30 @@ pub fn collapsed_rect(
     }
 }
 
-pub fn target_rect(
-    group: &Group,
-    folder_path: &[u64],
-    style: &ResolvedStyle,
-    max_work_h: i32,
-) -> (i32, i32, i32, i32) {
+pub fn target_rect(group: &Group, style: &ResolvedStyle, max_work_h: i32) -> (i32, i32, i32, i32) {
     if group.collapsed {
-        collapsed_rect(group, folder_path, style, max_work_h)
+        collapsed_rect(group, style, max_work_h)
     } else {
-        expanded_rect(group, folder_path, style, max_work_h)
+        expanded_rect(group, style, max_work_h)
     }
 }
 
-pub fn max_scroll(
-    group: &Group,
-    folder_path: &[u64],
-    style: &ResolvedStyle,
-    max_work_h: i32,
-) -> i32 {
+pub fn max_scroll(group: &Group, style: &ResolvedStyle, max_work_h: i32) -> i32 {
     if group.collapsed || group.show_all_icons {
         return 0;
     }
-    let (_, _, w, h) = expanded_rect(group, folder_path, style, max_work_h);
-    let layout = compute_layout(group, w, h, !folder_path.is_empty(), false);
+    let (_, _, w, h) = expanded_rect(group, style, max_work_h);
+    let layout = compute_layout(group, w, h, false);
     if !layout.has_body {
         return 0;
     }
-    let (cols, _, cell_h, _) = grid_metrics_in_body(layout.body, style);
-    let total = group.total_entries_at(folder_path) as i32;
-    let rows = (total + cols - 1) / cols;
-    let content_h = PADDING_Y * 2 + rows * cell_h;
-    (content_h - layout.body.3).max(0)
+    let body = compute_body_layout(group, style, layout.body, 0);
+    (body.total_content_h - layout.body.3).max(0)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn hit_test(
     group: &Group,
-    folder_path: &[u64],
     style: &ResolvedStyle,
     max_work_h: i32,
     x: i32,
@@ -391,12 +474,12 @@ pub fn hit_test(
     locked: bool,
     is_recording: bool,
 ) -> HitZone {
-    let (_, _, w, h) = target_rect(group, folder_path, style, max_work_h);
+    let (_, _, w, h) = target_rect(group, style, max_work_h);
     if x < 0 || y < 0 || x >= w || y >= h {
         return HitZone::Outside;
     }
 
-    let layout = compute_layout(group, w, h, !folder_path.is_empty(), is_recording);
+    let layout = compute_layout(group, w, h, is_recording);
 
     if let Some(sb) = layout.save_btn {
         if point_in_rect(x, y, sb) {
@@ -409,13 +492,7 @@ pub fn hit_test(
     if point_in_rect(x, y, layout.menu_btn) {
         return HitZone::MenuButton;
     }
-    if let Some(bb) = layout.back_btn {
-        if point_in_rect(x, y, bb) {
-            return HitZone::BackButton;
-        }
-    }
 
-    // Allow resizing when unlocked (and also while recording ClosedBefore!)
     let can_resize = (!locked && !group.animation_locked && layout.has_body) || is_recording;
     if can_resize {
         if x >= w - RESIZE_GRIP && y >= h - RESIZE_GRIP {
@@ -433,81 +510,73 @@ pub fn hit_test(
         return HitZone::Header;
     }
 
-    let Some((subfolders, items)) = group.entries_at(folder_path) else {
-        return HitZone::Body;
-    };
+    let body_layout = compute_body_layout(group, style, layout.body, scroll_offset);
 
-    let (cols, cell_w, cell_h, start_x) = grid_metrics_in_body(layout.body, style);
-    let rel_x = x - start_x;
-    let rel_y = y - layout.body.1 - PADDING_Y + scroll_offset;
-    if rel_x >= 0 && rel_y >= 0 {
-        let col = rel_x / cell_w;
-        let row = rel_y / cell_h;
-        if col < cols {
-            let idx = (row * cols + col) as usize;
-            if idx < subfolders.len() {
-                return HitZone::Subfolder(idx);
-            }
-            let item_idx = idx - subfolders.len();
-            if item_idx < items.len() {
-                return HitZone::Item(item_idx);
-            }
+    // Check items first (deepest interactive elements)
+    for slot in body_layout.items.iter().rev() {
+        if point_in_rect(x, y, slot.rect) {
+            return HitZone::Item(slot.item_key.clone());
+        }
+    }
+
+    // Check subfolder headers (deepest nested first)
+    for fb in body_layout.folders.iter().rev() {
+        if point_in_rect(x, y, fb.header_rect) {
+            return HitZone::SubfolderHeader(fb.folder_id);
         }
     }
 
     HitZone::Body
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DropTargetKind {
-    ItemSlot(usize),
-    IntoSubfolder(usize),
-    IntoParent,
-}
-
 pub fn drop_target_at(
     group: &Group,
-    folder_path: &[u64],
     style: &ResolvedStyle,
     max_work_h: i32,
     x: i32,
     y: i32,
     scroll_offset: i32,
-) -> DropTargetKind {
-    let (_, _, w, h) = target_rect(group, folder_path, style, max_work_h);
-    let layout = compute_layout(group, w, h, !folder_path.is_empty(), false);
+) -> DropTarget {
+    let (_, _, w, h) = target_rect(group, style, max_work_h);
+    let layout = compute_layout(group, w, h, false);
+    if !layout.has_body {
+        return DropTarget {
+            folder_path: Vec::new(),
+            insert_index: None,
+            highlight_folder_id: None,
+        };
+    }
 
-    if let Some(bb) = layout.back_btn {
-        if point_in_rect(x, y, bb) {
-            return DropTargetKind::IntoParent;
+    let body_layout = compute_body_layout(group, style, layout.body, scroll_offset);
+
+    // 1. Dropped on an existing item -> insert at that item's folder & slot
+    for slot in body_layout.items.iter().rev() {
+        if point_in_rect(x, y, slot.rect) {
+            return DropTarget {
+                folder_path: slot.folder_path.clone(),
+                insert_index: Some(slot.item_index),
+                highlight_folder_id: slot.folder_path.last().copied(),
+            };
         }
     }
 
-    if !layout.has_body {
-        return DropTargetKind::ItemSlot(
-            group
-                .entries_at(folder_path)
-                .map(|(_, i)| i.len())
-                .unwrap_or(0),
-        );
+    // 2. Dropped anywhere on a subfolder box (closed header OR expanded interior!)
+    for fb in body_layout.folders.iter().rev() {
+        if point_in_rect(x, y, fb.outer_rect) {
+            return DropTarget {
+                folder_path: fb.full_path.clone(),
+                insert_index: None,
+                highlight_folder_id: Some(fb.folder_id),
+            };
+        }
     }
 
-    let Some((subfolders, items)) = group.entries_at(folder_path) else {
-        return DropTargetKind::ItemSlot(0);
-    };
-
-    let (cols, cell_w, cell_h, start_x) = grid_metrics_in_body(layout.body, style);
-    let rel_x = (x - start_x).max(0);
-    let rel_y = (y - layout.body.1 - PADDING_Y + scroll_offset).max(0);
-    let col = (rel_x / cell_w).min(cols - 1);
-    let row = rel_y / cell_h;
-    let idx = (row * cols + col) as usize;
-
-    if idx < subfolders.len() {
-        return DropTargetKind::IntoSubfolder(idx);
+    // 3. Dropped on group root body
+    DropTarget {
+        folder_path: Vec::new(),
+        insert_index: None,
+        highlight_folder_id: None,
     }
-    let item_idx = idx.saturating_sub(subfolders.len()).min(items.len());
-    DropTargetKind::ItemSlot(item_idx)
 }
 
 fn point_in_rect(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
@@ -526,14 +595,14 @@ pub fn render_group(
     fonts: &FontPack,
     state: &RenderState<'_>,
 ) -> (i32, i32, Vec<u8>) {
-    let (_, _, def_w, def_h) = target_rect(group, state.folder_path, style, max_work_h);
+    let (_, _, def_w, def_h) = target_rect(group, style, max_work_h);
     let (w, h) = state.override_size.unwrap_or((def_w, def_h));
     let w = w.max(MIN_WIDTH);
     let h = h.max(HEADER_HEIGHT);
     let mut pixmap = Pixmap::new(w as u32, h as u32).unwrap();
 
     let is_recording = state.recording.is_some();
-    let layout = compute_layout(group, w, h, !state.folder_path.is_empty(), is_recording);
+    let layout = compute_layout(group, w, h, is_recording);
     let show_body = layout.has_body && state.content_alpha > 0.02;
 
     let radius = style.border_radius;
@@ -552,11 +621,10 @@ pub fn render_group(
                 || state.editing_text.is_some()
                 || state.is_drag_target
                 || is_recording
-                || !state.folder_path.is_empty()
         }
     };
 
-    // 1. Panel background (keep alpha >= 1 inside rounded rect so hit-testing works even at 0% opacity!)
+    // 1. Panel background
     if let Some(panel_path) =
         rounded_rect_path(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, radius)
     {
@@ -598,7 +666,9 @@ pub fn render_group(
             rounded_rect_path(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, radius)
         } else {
             match group.header_side {
-                HeaderSide::Top => top_rounded_rect_path(0.5, 0.5, hr.2 as f32 - 1.0, hr.3 as f32, radius),
+                HeaderSide::Top => {
+                    top_rounded_rect_path(0.5, 0.5, hr.2 as f32 - 1.0, hr.3 as f32, radius)
+                }
                 HeaderSide::Bottom => bottom_rounded_rect_path(
                     0.5,
                     hr.1 as f32,
@@ -606,7 +676,9 @@ pub fn render_group(
                     hr.3 as f32 - 0.5,
                     radius,
                 ),
-                HeaderSide::Left => left_rounded_rect_path(0.5, 0.5, hr.2 as f32, hr.3 as f32 - 1.0, radius),
+                HeaderSide::Left => {
+                    left_rounded_rect_path(0.5, 0.5, hr.2 as f32, hr.3 as f32 - 1.0, radius)
+                }
                 HeaderSide::Right => right_rounded_rect_path(
                     hr.0 as f32,
                     0.5,
@@ -649,13 +721,12 @@ pub fn render_group(
         }
     }
 
-    // 4. Header content (horizontal or vertical layout)
+    // 4. Header content
     if show_header_chrome {
-        // Common buttons
         draw_header_button(
             &mut pixmap,
             layout.menu_btn,
-            state.hover_zone == HitZone::MenuButton,
+            *state.hover_zone == HitZone::MenuButton,
             is_light,
         );
         draw_dots_icon(&mut pixmap, layout.menu_btn, [text_c[0], text_c[1], text_c[2]]);
@@ -663,7 +734,7 @@ pub fn render_group(
         draw_header_button(
             &mut pixmap,
             layout.collapse_btn,
-            state.hover_zone == HitZone::CollapseButton,
+            *state.hover_zone == HitZone::CollapseButton,
             is_light,
         );
         draw_chevron_icon(
@@ -674,30 +745,11 @@ pub fn render_group(
             [text_c[0], text_c[1], text_c[2]],
         );
 
-        // Back button when inside a nested subfolder
-        if let Some(bb) = layout.back_btn {
-            if state.drop_into_parent {
-                if let Some(p) = rounded_rect_path(bb.0 as f32, bb.1 as f32, bb.2 as f32, bb.3 as f32, 6.0) {
-                    let mut paint = Paint::default();
-                    paint.anti_alias = true;
-                    paint.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], 140));
-                    pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-                }
-            } else {
-                draw_header_button(
-                    &mut pixmap,
-                    bb,
-                    state.hover_zone == HitZone::BackButton,
-                    is_light,
-                );
-            }
-            draw_back_arrow(&mut pixmap, bb, [text_c[0], text_c[1], text_c[2]]);
-        }
-
-        // Save button during Before/After animation recording
         if let Some(sb) = layout.save_btn {
-            let hovered = state.hover_zone == HitZone::SaveAnimButton;
-            if let Some(p) = rounded_rect_path(sb.0 as f32, sb.1 as f32, sb.2 as f32, sb.3 as f32, 6.0) {
+            let hovered = *state.hover_zone == HitZone::SaveAnimButton;
+            if let Some(p) =
+                rounded_rect_path(sb.0 as f32, sb.1 as f32, sb.2 as f32, sb.3 as f32, 6.0)
+            {
                 let mut paint = Paint::default();
                 paint.anti_alias = true;
                 paint.set_color(Color::from_rgba8(
@@ -725,9 +777,9 @@ pub fn render_group(
         let display_title = match state.recording {
             Some(RecordingPhase::ClosedBefore) => "ANTES (Fechado)".to_string(),
             Some(RecordingPhase::OpenAfter) => "DEPOIS (Aberto)".to_string(),
-            None => group.current_folder_title(state.folder_path),
+            None => group.title.clone(),
         };
-        let total_here = group.total_entries_at(state.folder_path);
+        let total_here = group.items.len() + group.subfolders.len();
 
         if group.header_side.is_vertical() {
             render_vertical_header_content(
@@ -756,23 +808,15 @@ pub fn render_group(
         }
     }
 
-    // 5. Body content (nested subfolders + desktop items)
+    // 5. Body content (inline expandable subfolders + items!)
     if show_body {
         let br = layout.body;
         let clip_top = br.1;
         let clip_bottom = (br.1 + br.3 - 4).max(clip_top);
         let alpha_mul = state.content_alpha.clamp(0.0, 1.0);
 
-        let (subfolders, folder_items): (&[VirtualFolder], &[String]) = group
-            .entries_at(state.folder_path)
-            .unwrap_or((group.subfolders.as_slice(), group.items.as_slice()));
-
-        if subfolders.is_empty() && folder_items.is_empty() {
-            let hint = if state.folder_path.is_empty() {
-                "Arraste ícones para cá"
-            } else {
-                "Subpasta vazia — arraste ícones"
-            };
+        if group.subfolders.is_empty() && group.items.is_empty() {
+            let hint = "Arraste ícones para cá";
             let hw = measure_text(&fonts.regular, hint, 12.5);
             let hx = (br.0 as f32 + (br.2 as f32 - hw) / 2.0).max(br.0 as f32 + 8.0);
             let hy = br.1 as f32 + br.3 as f32 / 2.0 + 4.0;
@@ -792,176 +836,354 @@ pub fn render_group(
                 Some((clip_top, clip_bottom)),
             );
         } else {
-            let (cols, cell_w, cell_h, start_x) = grid_metrics_in_body(br, style);
+            let body_layout = compute_body_layout(group, style, br, state.scroll_offset);
             let icon_sz = style.icon_size.clamp(24, 64);
             let font_sz = style.font_size;
-            let total = subfolders.len() + folder_items.len();
 
-            for idx in 0..total {
-                let col = (idx as i32) % cols;
-                let row = (idx as i32) / cols;
-                let cx = start_x + col * cell_w;
-                let cy = br.1 + PADDING_Y + row * cell_h - state.scroll_offset;
-
-                if cy + cell_h < clip_top || cy > clip_bottom {
+            // 5a. Draw subfolder containers & headers (parent before child so nesting layers cleanly!)
+            for fb in &body_layout.folders {
+                let (ox, oy, ow, oh) = fb.outer_rect;
+                if oy + oh < clip_top || oy > clip_bottom {
                     continue;
                 }
 
-                if idx < subfolders.len() {
-                    // Render virtual nested subfolder
-                    let sf = &subfolders[idx];
-                    let zone = HitZone::Subfolder(idx);
-                    let is_hovered = state.hover_zone == zone;
-                    let is_selected = state.selected_entry == Some(zone);
-                    let is_dragging = state.dragging_entry == Some(zone);
-                    let is_drop_folder = state.drop_into_folder == Some(idx);
+                let zone = HitZone::SubfolderHeader(fb.folder_id);
+                let is_hovered = *state.hover_zone == zone;
+                let is_selected = state.selected_entry == Some(&zone);
+                let is_dragging = state.dragging_entry == Some(&zone);
+                let is_drop_here = state
+                    .drop_target
+                    .and_then(|d| d.highlight_folder_id)
+                    == Some(fb.folder_id);
 
-                    draw_cell_highlight(
-                        &mut pixmap,
-                        cx,
-                        cy,
-                        cell_w,
-                        cell_h,
-                        clip_top,
-                        clip_bottom,
-                        is_selected,
-                        is_hovered,
-                        is_drop_folder,
-                        accent,
-                        is_light,
-                        alpha_mul,
-                    );
-
-                    let icon_x = cx + (cell_w - icon_sz) / 2;
-                    let icon_y = cy + 6;
-                    if icon_y + icon_sz > clip_top && icon_y < clip_bottom {
-                        let op = if is_dragging {
-                            0.45 * alpha_mul
+                // Clip card rect vertically to body bounds
+                let vis_top = oy.max(clip_top);
+                let vis_bot = (oy + oh).min(clip_bottom);
+                if vis_bot > vis_top {
+                    let card_h = (vis_bot - vis_top) as f32;
+                    if let Some(card_path) =
+                        rounded_rect_path(ox as f32, vis_top as f32, ow as f32, card_h, 9.0)
+                    {
+                        let mut fill = Paint::default();
+                        fill.anti_alias = true;
+                        let card_alpha = if is_drop_here {
+                            75.0
+                        } else if fb.expanded {
+                            if is_light { 22.0 } else { 28.0 }
+                        } else if is_hovered || is_selected {
+                            if is_light { 34.0 } else { 42.0 }
                         } else {
-                            alpha_mul
+                            if is_light { 16.0 } else { 22.0 }
                         };
-                        if let Some(ref cpath) = sf.custom_icon {
-                            if let Some(img) = icons.get_custom_only(cpath) {
-                                draw_scaled_icon(
-                                    &mut pixmap,
-                                    img,
-                                    icon_x,
-                                    icon_y,
-                                    icon_sz,
-                                    op,
-                                    Some((clip_top, clip_bottom)),
-                                );
-                            } else {
-                                draw_vector_folder(
-                                    &mut pixmap,
-                                    icon_x,
-                                    icon_y,
-                                    icon_sz,
-                                    accent,
-                                    op,
-                                    clip_top,
-                                    clip_bottom,
-                                );
-                            }
+                        let (cr, cg, cb) = if is_drop_here {
+                            (accent[0], accent[1], accent[2])
+                        } else if is_light {
+                            (0, 0, 0)
+                        } else {
+                            (255, 255, 255)
+                        };
+                        fill.set_color(Color::from_rgba8(
+                            cr,
+                            cg,
+                            cb,
+                            (card_alpha * alpha_mul) as u8,
+                        ));
+                        pixmap.fill_path(
+                            &card_path,
+                            &fill,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+
+                        // Subtle border around subfolder card (brighter if expanded or drop target!)
+                        let mut stroke_p = Paint::default();
+                        stroke_p.anti_alias = true;
+                        if is_drop_here {
+                            stroke_p.set_color(Color::from_rgba8(
+                                accent[0],
+                                accent[1],
+                                accent[2],
+                                (235.0 * alpha_mul) as u8,
+                            ));
+                        } else if fb.expanded {
+                            stroke_p.set_color(Color::from_rgba8(
+                                accent[0],
+                                accent[1],
+                                accent[2],
+                                (95.0 * alpha_mul) as u8,
+                            ));
+                        } else {
+                            stroke_p.set_color(Color::from_rgba8(
+                                if is_light { 0 } else { 255 },
+                                if is_light { 0 } else { 255 },
+                                if is_light { 0 } else { 255 },
+                                (34.0 * alpha_mul) as u8,
+                            ));
+                        }
+                        let mut stroke = Stroke::default();
+                        stroke.width = if is_drop_here { 1.8 } else { 1.0 };
+                        pixmap.stroke_path(
+                            &card_path,
+                            &stroke_p,
+                            &stroke,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+
+                // Draw subfolder header bar content if visible
+                let (hx, hy, hw, hh) = fb.header_rect;
+                if hy + hh > clip_top && hy < clip_bottom {
+                    // Header hover highlight when expanded
+                    if fb.expanded && (is_hovered || is_selected) && hy >= clip_top && hy + hh <= clip_bottom
+                    {
+                        if let Some(hp) =
+                            top_rounded_rect_path(hx as f32, hy as f32, hw as f32, hh as f32, 9.0)
+                        {
+                            let mut p = Paint::default();
+                            p.anti_alias = true;
+                            p.set_color(Color::from_rgba8(
+                                if is_light { 0 } else { 255 },
+                                if is_light { 0 } else { 255 },
+                                if is_light { 0 } else { 255 },
+                                (24.0 * alpha_mul) as u8,
+                            ));
+                            pixmap.fill_path(&hp, &p, FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+
+                    // Expand/collapse chevron on the left of the subfolder bar
+                    let chev_r = (hx + 6, hy + (hh - 18) / 2, 18, 18);
+                    if chev_r.1 >= clip_top && chev_r.1 + chev_r.3 <= clip_bottom {
+                        draw_folder_chevron(
+                            &mut pixmap,
+                            chev_r,
+                            fb.expanded,
+                            [text_c[0], text_c[1], text_c[2]],
+                            alpha_mul,
+                        );
+                    }
+
+                    // Folder icon (custom or accent vector folder)
+                    let ficon_x = hx + 26;
+                    let ficon_y = hy + (hh - 20) / 2;
+                    let fop = if is_dragging {
+                        0.45 * alpha_mul
+                    } else {
+                        alpha_mul
+                    };
+                    if let Some(ref cpath) = fb.custom_icon {
+                        if let Some(img) = icons.get_custom_only(cpath) {
+                            draw_scaled_icon(
+                                &mut pixmap,
+                                img,
+                                ficon_x,
+                                ficon_y,
+                                20,
+                                fop,
+                                Some((clip_top, clip_bottom)),
+                            );
                         } else {
                             draw_vector_folder(
                                 &mut pixmap,
-                                icon_x,
-                                icon_y,
-                                icon_sz,
+                                ficon_x,
+                                ficon_y,
+                                20,
                                 accent,
-                                op,
+                                fop,
                                 clip_top,
                                 clip_bottom,
                             );
                         }
+                    } else {
+                        draw_vector_folder(
+                            &mut pixmap,
+                            ficon_x,
+                            ficon_y,
+                            20,
+                            accent,
+                            fop,
+                            clip_top,
+                            clip_bottom,
+                        );
+                    }
 
-                        // Small badge showing number of items inside this subfolder
-                        let cnt = sf.total_entries();
-                        if cnt > 0 && icon_y + icon_sz <= clip_bottom && icon_y >= clip_top {
-                            let cstr = cnt.to_string();
-                            let tw = measure_text(&fonts.bold, &cstr, 10.0);
-                            let bw = (tw + 8.0).max(16.0);
-                            let bx = (icon_x + icon_sz) as f32 - bw + 3.0;
-                            let by = (icon_y + icon_sz) as f32 - 14.0;
-                            if let Some(bp) = rounded_rect_path(bx, by, bw, 15.0, 7.5) {
-                                let mut p = Paint::default();
-                                p.anti_alias = true;
-                                p.set_color(Color::from_rgba8(
-                                    20,
-                                    24,
-                                    32,
-                                    (225.0 * alpha_mul) as u8,
-                                ));
-                                pixmap.fill_path(&bp, &p, FillRule::Winding, Transform::identity(), None);
-                            }
-                            draw_text(
-                                &mut pixmap,
-                                &fonts.bold,
-                                &cstr,
-                                10.0,
-                                bx + (bw - tw) / 2.0,
-                                by + 11.0,
-                                [255, 255, 255, (245.0 * alpha_mul) as u8],
-                                Some((clip_top, clip_bottom)),
-                            );
+                    // Count badge on the right of subfolder header
+                    let cnt_str = fb.total_entries.to_string();
+                    let cnt_w = measure_text(&fonts.regular, &cnt_str, 11.0);
+                    let badge_w = (cnt_w + 12.0).max(20.0);
+                    let badge_x = (hx + hw) as f32 - badge_w - 8.0;
+                    let badge_y = hy as f32 + (hh as f32 - 17.0) / 2.0;
+
+                    if badge_y >= clip_top as f32 && badge_y + 17.0 <= clip_bottom as f32 {
+                        if let Some(bp) = rounded_rect_path(badge_x, badge_y, badge_w, 17.0, 8.5) {
+                            let mut paint = Paint::default();
+                            paint.anti_alias = true;
+                            paint.set_color(Color::from_rgba8(
+                                accent[0],
+                                accent[1],
+                                accent[2],
+                                ((if is_light { 42.0 } else { 54.0 }) * alpha_mul) as u8,
+                            ));
+                            pixmap.fill_path(&bp, &paint, FillRule::Winding, Transform::identity(), None);
+                        }
+                        draw_text(
+                            &mut pixmap,
+                            &fonts.regular,
+                            &cnt_str,
+                            11.0,
+                            badge_x + (badge_w - cnt_w) / 2.0,
+                            badge_y + 12.3,
+                            [
+                                subtext_c[0],
+                                subtext_c[1],
+                                subtext_c[2],
+                                (235.0 * alpha_mul) as u8,
+                            ],
+                            Some((clip_top, clip_bottom)),
+                        );
+                    }
+
+                    // Subfolder name (or inline rename input)
+                    let name_x = (hx + 52) as f32;
+                    let max_name_w = (badge_x - name_x - 8.0).max(32.0);
+                    let is_renaming = state.editing_subfolder_id == Some(fb.folder_id);
+                    let label = if is_renaming {
+                        format!("{}|", state.editing_text.unwrap_or(&fb.name))
+                    } else {
+                        fb.name.clone()
+                    };
+
+                    if is_renaming && hy + 4 >= clip_top && hy + hh - 4 <= clip_bottom {
+                        if let Some(bp) = rounded_rect_path(
+                            name_x - 4.0,
+                            hy as f32 + 5.0,
+                            max_name_w + 6.0,
+                            (hh - 10) as f32,
+                            5.0,
+                        ) {
+                            let mut fill = Paint::default();
+                            fill.anti_alias = true;
+                            fill.set_color(Color::from_rgba8(12, 16, 24, 210));
+                            pixmap.fill_path(&bp, &fill, FillRule::Winding, Transform::identity(), None);
+                            let mut sp = Paint::default();
+                            sp.anti_alias = true;
+                            sp.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], 230));
+                            let mut st = Stroke::default();
+                            st.width = 1.4;
+                            pixmap.stroke_path(&bp, &sp, &st, Transform::identity(), None);
                         }
                     }
 
-                    // Label (or inline rename of subfolder!)
-                    let label_str = if state.editing_subfolder_idx == Some(idx) {
-                        format!("{}|", state.editing_text.unwrap_or(&sf.name))
-                    } else {
-                        sf.name.clone()
-                    };
-                    draw_cell_label(
+                    let clipped_name = truncate_text(&fonts.bold, &label, 12.5, max_name_w);
+                    let text_y = hy as f32 + hh as f32 / 2.0 + 4.5;
+                    if style.text_shadow {
+                        draw_text(
+                            &mut pixmap,
+                            &fonts.bold,
+                            &clipped_name,
+                            12.5,
+                            name_x,
+                            text_y + 1.0,
+                            [0, 0, 0, (145.0 * alpha_mul) as u8],
+                            Some((clip_top, clip_bottom)),
+                        );
+                    }
+                    draw_text(
+                        &mut pixmap,
+                        &fonts.bold,
+                        &clipped_name,
+                        12.5,
+                        name_x,
+                        text_y,
+                        [
+                            text_c[0],
+                            text_c[1],
+                            text_c[2],
+                            ((if is_dragging { 120.0 } else { text_c[3] as f32 }) * alpha_mul)
+                                as u8,
+                        ],
+                        Some((clip_top, clip_bottom)),
+                    );
+
+                    // Separator line between subfolder header and expanded interior
+                    if fb.expanded && hy + hh >= clip_top && hy + hh < clip_bottom {
+                        if let Some(sep) =
+                            Rect::from_xywh((hx + 8) as f32, (hy + hh) as f32, (hw - 16) as f32, 1.0)
+                        {
+                            let mut sp = Paint::default();
+                            sp.set_color(Color::from_rgba8(
+                                accent[0],
+                                accent[1],
+                                accent[2],
+                                (48.0 * alpha_mul) as u8,
+                            ));
+                            pixmap.fill_rect(sep, &sp, Transform::identity(), None);
+                        }
+                    }
+                }
+
+                // Empty hint inside expanded subfolder
+                if fb.expanded && fb.is_empty {
+                    let hint = "Arraste ícones para dentro";
+                    let hw_t = measure_text(&fonts.regular, hint, 11.5);
+                    let tx = ox as f32 + ((ow as f32 - hw_t) / 2.0).max(8.0);
+                    let ty = (oy + SUBFOLDER_HEADER_H + 22) as f32;
+                    draw_text(
                         &mut pixmap,
                         &fonts.regular,
-                        &label_str,
-                        font_sz,
-                        cx,
-                        cy,
-                        cell_w,
-                        icon_sz,
-                        text_c,
-                        style.text_shadow,
-                        is_dragging,
-                        alpha_mul,
-                        clip_top,
-                        clip_bottom,
+                        hint,
+                        11.5,
+                        tx,
+                        ty,
+                        [
+                            subtext_c[0],
+                            subtext_c[1],
+                            subtext_c[2],
+                            (165.0 * alpha_mul) as u8,
+                        ],
+                        Some((clip_top, clip_bottom)),
                     );
-                } else {
-                    // Render desktop item
-                    let item_idx = idx - subfolders.len();
-                    let key = &folder_items[item_idx];
-                    let Some(item) = items.get(key) else {
-                        continue;
-                    };
-                    let zone = HitZone::Item(item_idx);
-                    let is_hovered = state.hover_zone == zone;
-                    let is_selected = state.selected_entry == Some(zone);
-                    let is_dragging = state.dragging_entry == Some(zone);
+                }
+            }
 
-                    draw_cell_highlight(
-                        &mut pixmap,
-                        cx,
-                        cy,
-                        cell_w,
-                        cell_h,
-                        clip_top,
-                        clip_bottom,
-                        is_selected,
-                        is_hovered,
-                        false,
-                        accent,
-                        is_light,
-                        alpha_mul,
-                    );
+            // 5b. Draw all visible desktop items (both root items and items inside expanded subfolders!)
+            for slot in &body_layout.items {
+                let (cx, cy, cell_w, cell_h) = slot.rect;
+                if cy + cell_h < clip_top || cy > clip_bottom {
+                    continue;
+                }
+                let Some(item) = items.get(&slot.item_key) else {
+                    continue;
+                };
 
-                    // Drop slot insertion bar
-                    if state.drop_slot == Some(item_idx)
-                        && state.drop_into_folder.is_none()
-                        && state.is_drag_target
+                let zone = HitZone::Item(slot.item_key.clone());
+                let is_hovered = *state.hover_zone == zone;
+                let is_selected = state.selected_entry == Some(&zone);
+                let is_dragging = state.dragging_entry == Some(&zone);
+
+                draw_cell_highlight(
+                    &mut pixmap,
+                    cx,
+                    cy,
+                    cell_w,
+                    cell_h,
+                    clip_top,
+                    clip_bottom,
+                    is_selected,
+                    is_hovered,
+                    accent,
+                    is_light,
+                    alpha_mul,
+                );
+
+                // Insertion bar when dragging over this exact slot
+                if let Some(dt) = state.drop_target {
+                    if state.is_drag_target
+                        && dt.folder_path == slot.folder_path
+                        && dt.insert_index == Some(slot.item_index)
                     {
                         let marker_y = (cy + 8).max(clip_top) as f32;
                         let marker_h = (cell_h - 20).min(clip_bottom - cy - 8).max(4) as f32;
@@ -971,50 +1193,50 @@ pub fn render_group(
                             pixmap.fill_rect(r, &paint, Transform::identity(), None);
                         }
                     }
+                }
 
-                    let custom_path = custom_icons.get(&item.key).map(|s| s.as_str());
-                    let icon = icons.get_or_load(&item.key, &item.path, item.is_dir, custom_path);
-                    let icon_x = cx + (cell_w - icon_sz) / 2;
-                    let icon_y = cy + 6;
-                    if icon_y + icon_sz > clip_top && icon_y < clip_bottom {
-                        let op = if is_dragging {
-                            0.45 * alpha_mul
-                        } else {
-                            alpha_mul
-                        };
-                        draw_scaled_icon(
-                            &mut pixmap,
-                            icon,
-                            icon_x,
-                            icon_y,
-                            icon_sz,
-                            op,
-                            Some((clip_top, clip_bottom)),
-                        );
-                    }
-
-                    draw_cell_label(
+                let custom_path = custom_icons.get(&item.key).map(|s| s.as_str());
+                let icon = icons.get_or_load(&item.key, &item.path, item.is_dir, custom_path);
+                let icon_x = cx + (cell_w - icon_sz) / 2;
+                let icon_y = cy + 6;
+                if icon_y + icon_sz > clip_top && icon_y < clip_bottom {
+                    let op = if is_dragging {
+                        0.45 * alpha_mul
+                    } else {
+                        alpha_mul
+                    };
+                    draw_scaled_icon(
                         &mut pixmap,
-                        &fonts.regular,
-                        &item.name,
-                        font_sz,
-                        cx,
-                        cy,
-                        cell_w,
+                        icon,
+                        icon_x,
+                        icon_y,
                         icon_sz,
-                        text_c,
-                        style.text_shadow,
-                        is_dragging,
-                        alpha_mul,
-                        clip_top,
-                        clip_bottom,
+                        op,
+                        Some((clip_top, clip_bottom)),
                     );
                 }
+
+                draw_cell_label(
+                    &mut pixmap,
+                    &fonts.regular,
+                    &item.name,
+                    font_sz,
+                    cx,
+                    cy,
+                    cell_w,
+                    icon_sz,
+                    text_c,
+                    style.text_shadow,
+                    is_dragging,
+                    alpha_mul,
+                    clip_top,
+                    clip_bottom,
+                );
             }
         }
 
         // Scrollbar indicator
-        let max_s = max_scroll(group, state.folder_path, style, max_work_h);
+        let max_s = max_scroll(group, style, max_work_h);
         if max_s > 0 && state.override_size.is_none() {
             let track_y = (br.1 + 6) as f32;
             let track_h = (br.3 - 18).max(20) as f32;
@@ -1038,7 +1260,7 @@ pub fn render_group(
         }
     }
 
-    // Resize grip (shown when unlocked or while recording Before/After!)
+    // Resize grip
     let show_grip = ((show_body && !state.locked && !group.animation_locked) || is_recording)
         && state.override_size.is_none()
         && (bg[3] > 0 || state.is_hovered_any || is_recording);
@@ -1059,7 +1281,7 @@ pub fn render_group(
         }
     }
 
-    // 6. Outer border (bright pulsing amber/green border during Before/After recording, accent on drag target)
+    // 6. Outer border
     let draw_border = is_recording
         || state.is_drag_target
         || (style.border_width > 0.05 && style.border_color[3] > 0)
@@ -1109,7 +1331,6 @@ pub fn render_group(
         }
     }
 
-    // Convert premultiplied RGBA -> premultiplied BGRA for Win32 UpdateLayeredWindow
     let mut bgra = pixmap.take();
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
@@ -1136,12 +1357,7 @@ fn render_horizontal_header_content(
     let subtext_c = style.subtext_color;
     let is_light = style.is_light;
 
-    let mut cur_x = if let Some(bb) = layout.back_btn {
-        (bb.0 + bb.2 + 6) as f32
-    } else {
-        12.0
-    };
-
+    let mut cur_x = 12.0f32;
     let show_icon = group.header_label_mode != HeaderLabelMode::NameOnly;
     let show_name =
         group.header_label_mode != HeaderLabelMode::IconOnly || state.recording.is_some();
@@ -1171,7 +1387,7 @@ fn render_horizontal_header_content(
         .map(|s| s.0 - 6)
         .unwrap_or(layout.menu_btn.0 - 8);
 
-    if state.editing_text.is_some() && state.editing_subfolder_idx.is_none() {
+    if state.editing_text.is_some() && state.editing_subfolder_id.is_none() {
         let edit_text = state.editing_text.unwrap_or("");
         let box_x = cur_x - 2.0;
         let box_y = hr.1 as f32 + 6.0;
@@ -1295,11 +1511,7 @@ fn render_vertical_header_content(
     let subtext_c = style.subtext_color;
     let is_light = style.is_light;
 
-    let mut cur_y = if let Some(bb) = layout.back_btn {
-        bb.1 + bb.3 + 8
-    } else {
-        12
-    };
+    let mut cur_y = 12i32;
     let bottom_limit = layout
         .save_btn
         .map(|s| s.1 - 6)
@@ -1329,7 +1541,7 @@ fn render_vertical_header_content(
 
     if show_name && cur_y + 14 <= bottom_limit {
         let max_w = (hr.2 - 12).max(24) as f32;
-        let text_to_draw = if state.editing_text.is_some() && state.editing_subfolder_idx.is_none() {
+        let text_to_draw = if state.editing_text.is_some() && state.editing_subfolder_id.is_none() {
             format!("{}|", state.editing_text.unwrap_or(""))
         } else {
             display_title.to_string()
@@ -1408,12 +1620,11 @@ fn draw_cell_highlight(
     clip_bottom: i32,
     is_selected: bool,
     is_hovered: bool,
-    is_drop_folder: bool,
     accent: [u8; 4],
     is_light: bool,
     alpha_mul: f32,
 ) {
-    if !is_selected && !is_hovered && !is_drop_folder {
+    if !is_selected && !is_hovered {
         return;
     }
     let rx = (cx + 3) as f32;
@@ -1426,22 +1637,6 @@ fn draw_cell_highlight(
     if let Some(cp) = rounded_rect_path(rx, ry, rw, rh, 8.0) {
         let mut paint = Paint::default();
         paint.anti_alias = true;
-        if is_drop_folder {
-            paint.set_color(Color::from_rgba8(
-                accent[0],
-                accent[1],
-                accent[2],
-                (110.0 * alpha_mul) as u8,
-            ));
-            pixmap.fill_path(&cp, &paint, FillRule::Winding, Transform::identity(), None);
-            let mut sp = Paint::default();
-            sp.anti_alias = true;
-            sp.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], 240));
-            let mut stroke = Stroke::default();
-            stroke.width = 1.8;
-            pixmap.stroke_path(&cp, &sp, &stroke, Transform::identity(), None);
-            return;
-        }
         if is_selected {
             paint.set_color(Color::from_rgba8(
                 accent[0],
@@ -1528,7 +1723,6 @@ fn draw_vector_folder(
     };
     let sf = s as f32;
 
-    // Back tab (slightly darker)
     let mut pb_back = PathBuilder::new();
     pb_back.move_to(sf * 0.08, sf * 0.24);
     pb_back.line_to(sf * 0.14, sf * 0.16);
@@ -1550,7 +1744,6 @@ fn draw_vector_folder(
         tmp.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
     }
 
-    // Front folder body
     if let Some(front) =
         rounded_rect_path(sf * 0.08, sf * 0.28, sf * 0.84, sf * 0.58, (sf * 0.12).max(3.0))
     {
@@ -1564,7 +1757,6 @@ fn draw_vector_folder(
         ));
         tmp.fill_path(&front, &paint, FillRule::Winding, Transform::identity(), None);
 
-        // Subtle inner highlight line on top of folder front
         if let Some(hi) = Rect::from_xywh(sf * 0.14, sf * 0.31, sf * 0.72, 1.5) {
             let mut hp = Paint::default();
             hp.set_color(Color::from_rgba8(255, 255, 255, (90.0 * opacity) as u8));
@@ -1573,6 +1765,41 @@ fn draw_vector_folder(
     }
 
     blit_clipped(pixmap, &tmp, x, y, clip_top, clip_bottom);
+}
+
+fn draw_folder_chevron(
+    pixmap: &mut Pixmap,
+    r: (i32, i32, i32, i32),
+    expanded: bool,
+    rgb: [u8; 3],
+    alpha_mul: f32,
+) {
+    let cx = r.0 as f32 + r.2 as f32 / 2.0;
+    let cy = r.1 as f32 + r.3 as f32 / 2.0;
+    let mut pb = PathBuilder::new();
+    if expanded {
+        pb.move_to(cx - 4.0, cy - 2.0);
+        pb.line_to(cx, cy + 2.5);
+        pb.line_to(cx + 4.0, cy - 2.0);
+    } else {
+        pb.move_to(cx - 2.0, cy - 4.0);
+        pb.line_to(cx + 2.5, cy);
+        pb.line_to(cx - 2.0, cy + 4.0);
+    }
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(Color::from_rgba8(
+            rgb[0],
+            rgb[1],
+            rgb[2],
+            (215.0 * alpha_mul) as u8,
+        ));
+        let mut stroke = Stroke::default();
+        stroke.width = 1.7;
+        stroke.line_cap = LineCap::Round;
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
 }
 
 fn draw_scaled_icon(
@@ -1675,26 +1902,6 @@ fn draw_header_button(
             if is_light { 26 } else { 36 },
         ));
         pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-    }
-}
-
-fn draw_back_arrow(pixmap: &mut Pixmap, r: (i32, i32, i32, i32), rgb: [u8; 3]) {
-    let cx = r.0 as f32 + r.2 as f32 / 2.0;
-    let cy = r.1 as f32 + r.3 as f32 / 2.0;
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx + 4.5, cy);
-    pb.line_to(cx - 4.0, cy);
-    pb.move_to(cx - 0.5, cy - 4.0);
-    pb.line_to(cx - 4.5, cy);
-    pb.line_to(cx - 0.5, cy + 4.0);
-    if let Some(path) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
-        paint.set_color(Color::from_rgba8(rgb[0], rgb[1], rgb[2], 225));
-        let mut stroke = Stroke::default();
-        stroke.width = 1.8;
-        stroke.line_cap = LineCap::Round;
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }
 
@@ -1976,18 +2183,30 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn renders_side_header_and_nested_subfolders() {
+    fn renders_inline_expanded_subfolders_and_hits_nested_items() {
         let fonts = FontPack::load_system_fonts();
         let mut icons = IconCache::new();
-        let item_path = PathBuf::from(r"C:\Users\Test\Desktop\MeuApp.lnk");
-        let key = DesktopItem::normalize_key(&item_path);
+        let p1 = PathBuf::from(r"C:\Users\Test\Desktop\Steam.lnk");
+        let k1 = DesktopItem::normalize_key(&p1);
+        let p2 = PathBuf::from(r"C:\Users\Test\Desktop\Chrome.lnk");
+        let k2 = DesktopItem::normalize_key(&p2);
         let mut items = HashMap::new();
         items.insert(
-            key.clone(),
+            k1.clone(),
             DesktopItem {
-                path: item_path,
-                key: key.clone(),
-                name: "Meu App".to_string(),
+                path: p1,
+                key: k1.clone(),
+                name: "Steam".to_string(),
+                is_dir: false,
+                extension: "lnk".to_string(),
+            },
+        );
+        items.insert(
+            k2.clone(),
+            DesktopItem {
+                path: p2,
+                key: k2.clone(),
+                name: "Chrome".to_string(),
                 is_dir: false,
                 extension: "lnk".to_string(),
             },
@@ -1995,26 +2214,27 @@ mod tests {
 
         let group = Group {
             id: 1,
-            title: "Lateral".to_string(),
+            title: "Apps".to_string(),
             x: 24,
             y: 24,
-            width: 360,
-            height: 240,
+            width: 340,
+            height: 320,
             collapsed: false,
             color: GroupColor::Ocean,
             opacity: 212,
-            items: vec![key],
+            items: vec![k2.clone()],
             subfolders: vec![VirtualFolder {
                 id: 10,
                 name: "Jogos".to_string(),
+                expanded: true,
                 custom_icon: None,
-                items: vec![],
+                items: vec![k1.clone()],
                 subfolders: vec![],
             }],
             auto_category: Some(Category::Apps),
-            collapse_direction: CollapseDirection::Left,
-            header_side: HeaderSide::Left,
-            header_label_mode: HeaderLabelMode::IconOnly,
+            collapse_direction: CollapseDirection::Up,
+            header_side: HeaderSide::Top,
+            header_label_mode: HeaderLabelMode::IconAndName,
             closed_rect: None,
             animation_locked: false,
             show_all_icons: false,
@@ -2025,21 +2245,19 @@ mod tests {
         let sheet = StyleSheet::default();
         let style = sheet.resolve_for_group(&group);
         let custom_icons = HashMap::new();
+        let hover = HitZone::SubfolderHeader(10);
 
         let state = RenderState {
-            folder_path: &[],
-            hover_zone: HitZone::Subfolder(0),
+            hover_zone: &hover,
             is_hovered_any: true,
             selected_entry: None,
             dragging_entry: None,
             is_drag_target: false,
-            drop_slot: None,
-            drop_into_folder: Some(0),
-            drop_into_parent: false,
+            drop_target: None,
             scroll_offset: 0,
             locked: false,
             editing_text: None,
-            editing_subfolder_idx: None,
+            editing_subfolder_id: None,
             override_size: None,
             content_alpha: 1.0,
             recording: None,
@@ -2055,23 +2273,31 @@ mod tests {
             &fonts,
             &state,
         );
-        assert_eq!(w, 360);
-        assert_eq!(h, 240);
+        assert_eq!(w, 340);
+        assert_eq!(h, 320);
         assert_eq!(bgra.len(), (w * h * 4) as usize);
 
-        // Left IconOnly header is 48px wide; body starts at x = 48
-        assert_eq!(
-            hit_test(&group, &[], &style, 1000, 20, 20, 0, false, false),
-            HitZone::Header
-        );
-        assert_eq!(
-            hit_test(&group, &[], &style, 1000, 80, 40, 0, false, false),
-            HitZone::Subfolder(0)
-        );
+        // Both the nested item inside expanded "Jogos" AND root item "Chrome" are laid out simultaneously!
+        let layout = compute_layout(&group, w, h, false);
+        let body = compute_body_layout(&group, &style, layout.body, 0);
+        assert_eq!(body.folders.len(), 1);
+        assert_eq!(body.items.len(), 2);
+        assert_eq!(body.items[0].item_key, k1);
+        assert_eq!(body.items[0].folder_path, vec![10]);
+        assert_eq!(body.items[1].item_key, k2);
+        assert!(body.items[1].folder_path.is_empty());
 
-        // Collapsed left IconOnly tab should be 48px wide anchored at x=24
-        let cr = collapsed_rect(&group, &[], &style, 1000);
-        assert_eq!(cr.0, 24);
-        assert_eq!(cr.2, SIDE_HEADER_ICON_ONLY_W);
+        // Hit-testing subfolder header returns SubfolderHeader(10)
+        let fh = body.folders[0].header_rect;
+        assert_eq!(
+            hit_test(&group, &style, 1000, fh.0 + 10, fh.1 + 10, 0, false, false),
+            HitZone::SubfolderHeader(10)
+        );
+        // Hit-testing nested item inside expanded subfolder returns Item(k1)
+        let ir = body.items[0].rect;
+        assert_eq!(
+            hit_test(&group, &style, 1000, ir.0 + 10, ir.1 + 10, 0, false, false),
+            HitZone::Item(k1)
+        );
     }
 }
