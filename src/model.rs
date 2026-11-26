@@ -13,10 +13,11 @@ pub enum GroupColor {
     Rose,
     Cyan,
     Frost,
+    Transparent,
 }
 
 impl GroupColor {
-    pub const ALL: [GroupColor; 8] = [
+    pub const ALL: [GroupColor; 9] = [
         GroupColor::Slate,
         GroupColor::Ocean,
         GroupColor::Violet,
@@ -25,6 +26,7 @@ impl GroupColor {
         GroupColor::Rose,
         GroupColor::Cyan,
         GroupColor::Frost,
+        GroupColor::Transparent,
     ];
 
     pub fn display_name(&self) -> &'static str {
@@ -37,6 +39,7 @@ impl GroupColor {
             GroupColor::Rose => "Rosa Rubi",
             GroupColor::Cyan => "Ciano Gelo",
             GroupColor::Frost => "Claro Translúcido",
+            GroupColor::Transparent => "Sem cor (Transparente)",
         }
     }
 
@@ -99,8 +102,142 @@ impl GroupColor {
                 [24, 28, 36],
                 [84, 92, 108],
             ),
+            GroupColor::Transparent => (
+                [18, 20, 28],
+                [24, 28, 38],
+                [110, 168, 254],
+                [250, 252, 255],
+                [200, 210, 226],
+            ),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CollapseDirection {
+    #[default]
+    Up,
+    Down,
+    Left,
+    Right,
+    Center,
+}
+
+impl CollapseDirection {
+    pub const ALL: [CollapseDirection; 5] = [
+        CollapseDirection::Up,
+        CollapseDirection::Down,
+        CollapseDirection::Left,
+        CollapseDirection::Right,
+        CollapseDirection::Center,
+    ];
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            CollapseDirection::Up => "Para cima (↑)",
+            CollapseDirection::Down => "Para baixo (↓)",
+            CollapseDirection::Left => "Para a esquerda (←)",
+            CollapseDirection::Right => "Para a direita (→)",
+            CollapseDirection::Center => "Centro / Zoom (⤢)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AnimationSpeed {
+    Instant,
+    Fast,
+    #[default]
+    Smooth,
+    Slow,
+}
+
+impl AnimationSpeed {
+    pub const ALL: [AnimationSpeed; 4] = [
+        AnimationSpeed::Instant,
+        AnimationSpeed::Fast,
+        AnimationSpeed::Smooth,
+        AnimationSpeed::Slow,
+    ];
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            AnimationSpeed::Instant => "Instantânea (sem animação)",
+            AnimationSpeed::Fast => "Rápida (150 ms)",
+            AnimationSpeed::Smooth => "Suave (260 ms)",
+            AnimationSpeed::Slow => "Lenta (420 ms)",
+        }
+    }
+
+    pub fn duration_ms(&self) -> f32 {
+        match self {
+            AnimationSpeed::Instant => 0.0,
+            AnimationSpeed::Fast => 150.0,
+            AnimationSpeed::Smooth => 260.0,
+            AnimationSpeed::Slow => 420.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HeaderMode {
+    #[default]
+    Always,
+    Hover,
+    Transparent,
+}
+
+impl HeaderMode {
+    pub const ALL: [HeaderMode; 3] = [
+        HeaderMode::Always,
+        HeaderMode::Hover,
+        HeaderMode::Transparent,
+    ];
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            HeaderMode::Always => "Sempre visível",
+            HeaderMode::Hover => "Mostrar ao passar o mouse",
+            HeaderMode::Transparent => "Cabeçalho sem fundo",
+        }
+    }
+}
+
+/// CSS-like per-group style overrides (editable via right-click menus or style.css).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupStyle {
+    #[serde(default)]
+    pub background: Option<[u8; 4]>,
+    #[serde(default)]
+    pub header_background: Option<[u8; 4]>,
+    #[serde(default)]
+    pub border_color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub border_width: Option<f32>,
+    #[serde(default)]
+    pub border_radius: Option<f32>,
+    #[serde(default)]
+    pub accent_color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub text_color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub subtext_color: Option<[u8; 4]>,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    #[serde(default)]
+    pub padding: Option<i32>,
+    #[serde(default)]
+    pub icon_size: Option<i32>,
+    #[serde(default)]
+    pub font_size: Option<f32>,
+    #[serde(default)]
+    pub header_mode: Option<HeaderMode>,
+    #[serde(default)]
+    pub show_count_badge: Option<bool>,
+    #[serde(default)]
+    pub show_accent_pill: Option<bool>,
+    #[serde(default)]
+    pub text_shadow: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -182,11 +319,21 @@ pub struct Group {
     pub items: Vec<String>,
     #[serde(default)]
     pub auto_category: Option<Category>,
+    #[serde(default)]
+    pub collapse_direction: CollapseDirection,
+    #[serde(default)]
+    pub show_all_icons: bool,
+    #[serde(default)]
+    pub custom_icon: Option<String>,
+    #[serde(default)]
+    pub style: GroupStyle,
 }
 
 fn default_opacity() -> u8 {
     212
 }
+
+pub const ALL_ICONS_GROUP_ID: u64 = 999_999;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutConfig {
@@ -197,6 +344,18 @@ pub struct LayoutConfig {
     pub pin_to_desktop: bool,
     #[serde(default = "default_true")]
     pub snap_to_grid: bool,
+    #[serde(default)]
+    pub animation_speed: AnimationSpeed,
+    #[serde(default)]
+    pub default_collapse_direction: CollapseDirection,
+    #[serde(default)]
+    pub show_all_mode: bool,
+    #[serde(default)]
+    pub all_icons_group: Option<Group>,
+    #[serde(default)]
+    pub custom_icons: HashMap<String, String>,
+    #[serde(default)]
+    pub custom_tray_icon: Option<String>,
     pub groups: Vec<Group>,
 }
 
@@ -213,6 +372,10 @@ impl LayoutConfig {
 
     pub fn config_path() -> PathBuf {
         Self::config_dir().join("layout.json")
+    }
+
+    pub fn css_path() -> PathBuf {
+        Self::config_dir().join("style.css")
     }
 
     pub fn load_or_create(items: &[DesktopItem], work_area: (i32, i32, i32, i32)) -> Self {
@@ -232,6 +395,12 @@ impl LayoutConfig {
             locked: false,
             pin_to_desktop: true,
             snap_to_grid: true,
+            animation_speed: AnimationSpeed::Smooth,
+            default_collapse_direction: CollapseDirection::Up,
+            show_all_mode: false,
+            all_icons_group: None,
+            custom_icons: HashMap::new(),
+            custom_tray_icon: None,
             groups: Vec::new(),
         };
         cfg.auto_organize(items, work_area);
@@ -249,9 +418,58 @@ impl LayoutConfig {
         Ok(())
     }
 
-    /// Synchronize existing groups with current desktop items:
-    /// - Removes paths that no longer exist on the desktop
-    /// - Assigns newly discovered items to a matching category group (or first group)
+    pub fn ensure_all_icons_group(
+        &mut self,
+        items: &[DesktopItem],
+        work_area: (i32, i32, i32, i32),
+    ) {
+        let (wa_left, wa_top, wa_right, wa_bottom) = work_area;
+        let wa_w = (wa_right - wa_left).max(800);
+        let wa_h = (wa_bottom - wa_top).max(600);
+        let keys: Vec<String> = items.iter().map(|i| i.key.clone()).collect();
+
+        if let Some(ref mut g) = self.all_icons_group {
+            // Preserve user ordering for items that still exist, append new items
+            let valid: HashSet<&str> = keys.iter().map(|s| s.as_str()).collect();
+            g.items.retain(|k| valid.contains(k.as_str()));
+            let existing: HashSet<String> = g.items.iter().cloned().collect();
+            for k in keys {
+                if !existing.contains(&k) {
+                    g.items.push(k);
+                }
+            }
+        } else {
+            let w = (wa_w - 64).clamp(480, 1120);
+            let h = (wa_h - 80).clamp(320, 760);
+            self.all_icons_group = Some(Group {
+                id: ALL_ICONS_GROUP_ID,
+                title: "Todos os Ícones".to_string(),
+                x: wa_left + 32,
+                y: wa_top + 28,
+                width: w,
+                height: h,
+                collapsed: false,
+                color: GroupColor::Slate,
+                opacity: default_opacity(),
+                items: keys,
+                auto_category: None,
+                collapse_direction: self.default_collapse_direction,
+                show_all_icons: true,
+                custom_icon: None,
+                style: GroupStyle::default(),
+            });
+        }
+    }
+
+    /// Returns the currently displayed groups (either all custom groups or the unified All Icons group).
+    pub fn active_groups(&self) -> Vec<&Group> {
+        if self.show_all_mode {
+            self.all_icons_group.iter().collect()
+        } else {
+            self.groups.iter().collect()
+        }
+    }
+
     pub fn sync_with_desktop(&mut self, items: &[DesktopItem], work_area: (i32, i32, i32, i32)) {
         let valid_keys: HashSet<&str> = items.iter().map(|i| i.key.as_str()).collect();
         let mut assigned: HashSet<String> = HashSet::new();
@@ -271,34 +489,36 @@ impl LayoutConfig {
 
         if self.groups.is_empty() {
             self.auto_organize(items, work_area);
-            return;
+        } else {
+            for item in items {
+                if assigned.contains(&item.key) {
+                    continue;
+                }
+                let cat = item.category();
+                if let Some(target) = self
+                    .groups
+                    .iter_mut()
+                    .find(|g| g.auto_category == Some(cat))
+                {
+                    target.items.push(item.key.clone());
+                } else if let Some(target) = self
+                    .groups
+                    .iter_mut()
+                    .find(|g| g.auto_category == Some(Category::Other))
+                {
+                    target.items.push(item.key.clone());
+                } else if let Some(first) = self.groups.first_mut() {
+                    first.items.push(item.key.clone());
+                }
+                assigned.insert(item.key.clone());
+            }
         }
 
-        for item in items {
-            if assigned.contains(&item.key) {
-                continue;
-            }
-            let cat = item.category();
-            if let Some(target) = self
-                .groups
-                .iter_mut()
-                .find(|g| g.auto_category == Some(cat))
-            {
-                target.items.push(item.key.clone());
-            } else if let Some(target) = self
-                .groups
-                .iter_mut()
-                .find(|g| g.auto_category == Some(Category::Other))
-            {
-                target.items.push(item.key.clone());
-            } else if let Some(first) = self.groups.first_mut() {
-                first.items.push(item.key.clone());
-            }
-            assigned.insert(item.key.clone());
+        if self.show_all_mode || self.all_icons_group.is_some() {
+            self.ensure_all_icons_group(items, work_area);
         }
     }
 
-    /// Rebuilds groups automatically by item category in a neat layout inside `work_area`.
     pub fn auto_organize(&mut self, items: &[DesktopItem], work_area: (i32, i32, i32, i32)) {
         let (wa_left, wa_top, wa_right, wa_bottom) = work_area;
         let wa_w = (wa_right - wa_left).max(800);
@@ -353,12 +573,15 @@ impl LayoutConfig {
                 opacity: default_opacity(),
                 items: list,
                 auto_category: Some(cat),
+                collapse_direction: self.default_collapse_direction,
+                show_all_icons: false,
+                custom_icon: None,
+                style: GroupStyle::default(),
             });
             idx += 1;
         }
 
         if new_groups.is_empty() {
-            // Create two starter groups if the Desktop is currently empty
             for (i, (title, color, cat)) in [
                 ("Aplicativos", GroupColor::Ocean, Some(Category::Apps)),
                 ("Documentos", GroupColor::Emerald, Some(Category::Documents)),
@@ -380,6 +603,10 @@ impl LayoutConfig {
                     opacity: default_opacity(),
                     items: Vec::new(),
                     auto_category: cat,
+                    collapse_direction: self.default_collapse_direction,
+                    show_all_icons: false,
+                    custom_icon: None,
+                    style: GroupStyle::default(),
                 });
             }
         }
@@ -394,7 +621,7 @@ impl LayoutConfig {
         let height = 250;
         let x = (wa_left + 48 + offset).min((wa_right - width - 16).max(wa_left));
         let y = (wa_top + 48 + offset).min((wa_bottom - height - 16).max(wa_top));
-        let color = GroupColor::ALL[self.groups.len() % GroupColor::ALL.len()];
+        let color = GroupColor::ALL[self.groups.len() % 8];
 
         let id = self.next_group_id;
         self.next_group_id += 1;
@@ -410,19 +637,22 @@ impl LayoutConfig {
             opacity: default_opacity(),
             items: Vec::new(),
             auto_category: None,
+            collapse_direction: self.default_collapse_direction,
+            show_all_icons: false,
+            custom_icon: None,
+            style: GroupStyle::default(),
         });
         id
     }
 
     pub fn delete_group(&mut self, group_id: u64) -> bool {
-        if self.groups.len() <= 1 {
+        if group_id == ALL_ICONS_GROUP_ID || self.groups.len() <= 1 {
             return false;
         }
         let Some(pos) = self.groups.iter().position(|g| g.id == group_id) else {
             return false;
         };
         let removed = self.groups.remove(pos);
-        // Move orphaned items into the first remaining group so nothing disappears
         if let Some(first) = self.groups.first_mut() {
             for item in removed.items {
                 if !first.items.contains(&item) {
@@ -441,7 +671,7 @@ impl LayoutConfig {
         insert_index: Option<usize>,
     ) -> bool {
         if from_group_id == to_group_id {
-            let Some(group) = self.groups.iter_mut().find(|g| g.id == from_group_id) else {
+            let Some(group) = self.get_group_mut(from_group_id) else {
                 return false;
             };
             let Some(old_idx) = group.items.iter().position(|k| k == item_key) else {
@@ -460,7 +690,7 @@ impl LayoutConfig {
         }
 
         let mut extracted = None;
-        if let Some(src) = self.groups.iter_mut().find(|g| g.id == from_group_id) {
+        if let Some(src) = self.get_group_mut(from_group_id) {
             if let Some(pos) = src.items.iter().position(|k| k == item_key) {
                 extracted = Some(src.items.remove(pos));
             }
@@ -470,7 +700,7 @@ impl LayoutConfig {
             return false;
         };
 
-        if let Some(dst) = self.groups.iter_mut().find(|g| g.id == to_group_id) {
+        if let Some(dst) = self.get_group_mut(to_group_id) {
             if !dst.items.contains(&item) {
                 let idx = insert_index.unwrap_or(dst.items.len()).min(dst.items.len());
                 dst.items.insert(idx, item);
@@ -481,7 +711,7 @@ impl LayoutConfig {
     }
 
     pub fn sort_group(&mut self, group_id: u64, item_map: &HashMap<String, DesktopItem>) {
-        if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
+        if let Some(group) = self.get_group_mut(group_id) {
             group.items.sort_by(|a, b| {
                 let na = item_map
                     .get(a)
@@ -497,10 +727,16 @@ impl LayoutConfig {
     }
 
     pub fn get_group(&self, group_id: u64) -> Option<&Group> {
+        if group_id == ALL_ICONS_GROUP_ID {
+            return self.all_icons_group.as_ref();
+        }
         self.groups.iter().find(|g| g.id == group_id)
     }
 
     pub fn get_group_mut(&mut self, group_id: u64) -> Option<&mut Group> {
+        if group_id == ALL_ICONS_GROUP_ID {
+            return self.all_icons_group.as_mut();
+        }
         self.groups.iter_mut().find(|g| g.id == group_id)
     }
 }
@@ -543,6 +779,12 @@ mod tests {
             locked: false,
             pin_to_desktop: true,
             snap_to_grid: true,
+            animation_speed: AnimationSpeed::Smooth,
+            default_collapse_direction: CollapseDirection::Up,
+            show_all_mode: false,
+            all_icons_group: None,
+            custom_icons: HashMap::new(),
+            custom_tray_icon: None,
             groups: Vec::new(),
         };
         cfg.auto_organize(&items, (0, 0, 1920, 1040));

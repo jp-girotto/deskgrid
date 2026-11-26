@@ -1,16 +1,20 @@
-use crate::model::DesktopItem;
+use crate::model::{DesktopItem, LayoutConfig};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, IsWindowVisible, PostMessageW, SendMessageW,
@@ -273,3 +277,74 @@ pub fn start_desktop_watcher(target_hwnd: isize, refresh_msg: u32) -> Option<Rec
 
     Some(watcher)
 }
+
+pub fn start_css_watcher(target_hwnd: isize, css_msg: u32) -> Option<RecommendedWatcher> {
+    let dir = LayoutConfig::config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let pending = Arc::new(AtomicBool::new(false));
+    let pending_cb = Arc::clone(&pending);
+
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        let Ok(ev) = res else {
+            return;
+        };
+        let is_css = ev.paths.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("style.css"))
+                .unwrap_or(false)
+        });
+        if is_css && !pending_cb.swap(true, Ordering::SeqCst) {
+            let flag = Arc::clone(&pending_cb);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                flag.store(false, Ordering::SeqCst);
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(target_hwnd as *mut _),
+                        css_msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        }
+    })
+    .ok()?;
+
+    let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+    Some(watcher)
+}
+
+/// Opens a native Windows file picker to select a custom icon or image.
+pub fn pick_icon_file(owner: HWND, title: &str) -> Option<PathBuf> {
+    let filter: Vec<u16> = "Ícones e Imagens (*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.exe)\0*.ico;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.exe\0Todos os arquivos (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title_w = str_to_wide_null(title);
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+    if !ok {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    if len == 0 {
+        return None;
+    }
+    let path_str = String::from_utf16_lossy(&file_buf[..len]);
+    Some(PathBuf::from(path_str))
+}
+

@@ -2,19 +2,30 @@ use crate::desktop::to_wide_null;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::Path;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, SIZE};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+use std::ptr::{copy_nonoverlapping, null_mut};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, PixmapRef, Rect,
+    Transform,
 };
-use windows::Win32::System::Com::IBindCtx;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GENERIC_READ, HWND, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits,
+    GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPRGBA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CoCreateInstance, IBindCtx, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
     SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, DestroyIcon, GetIconInfo, HICON, ICONINFO,
+};
 
 /// Premultiplied RGBA8 image ready to composite with `tiny-skia`.
 #[derive(Clone)]
@@ -35,16 +46,199 @@ impl IconCache {
         }
     }
 
-    pub fn get_or_load(&mut self, key: &str, path: &Path, is_dir: bool) -> &IconImage {
+    pub fn get_or_load(
+        &mut self,
+        key: &str,
+        path: &Path,
+        is_dir: bool,
+        custom_icon_path: Option<&str>,
+    ) -> &IconImage {
+        if let Some(custom_str) = custom_icon_path {
+            let ckey = format!("custom::{}", custom_str.to_lowercase());
+            if !self.cache.contains_key(&ckey) {
+                let cpath = Path::new(custom_str);
+                if let Some(img) = load_custom_image(cpath, 64) {
+                    self.cache.insert(ckey.clone(), img);
+                }
+            }
+            if self.cache.contains_key(&ckey) {
+                return self.cache.get(&ckey).unwrap();
+            }
+        }
+
         if !self.cache.contains_key(key) {
-            let img = extract_icon(path, 48).unwrap_or_else(|| fallback_icon(is_dir, 48));
+            let img = extract_icon(path, 64).unwrap_or_else(|| fallback_icon(is_dir, 48));
             self.cache.insert(key.to_string(), img);
         }
         self.cache.get(key).unwrap()
     }
 
+    pub fn get_custom_only(&mut self, custom_str: &str) -> Option<&IconImage> {
+        let ckey = format!("custom::{}", custom_str.to_lowercase());
+        if !self.cache.contains_key(&ckey) {
+            let cpath = Path::new(custom_str);
+            if let Some(img) = load_custom_image(cpath, 64) {
+                self.cache.insert(ckey.clone(), img);
+            }
+        }
+        self.cache.get(&ckey)
+    }
+
     pub fn clear(&mut self) {
         self.cache.clear();
+    }
+}
+
+/// Loads any custom icon or image (`.png`, `.jpg`, `.bmp`, `.webp`, `.gif`, `.ico`, `.exe`, `.lnk`).
+pub fn load_custom_image(path: &Path, max_size: u32) -> Option<IconImage> {
+    if !path.exists() {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "ico"
+    ) {
+        if let Some(img) = load_via_wic(path, max_size) {
+            return Some(img);
+        }
+    }
+    extract_icon(path, max_size as i32)
+}
+
+fn load_via_wic(path: &Path, max_size: u32) -> Option<IconImage> {
+    let wide = to_wide_null(path.as_os_str());
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let decoder = factory
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut src_w = 0u32;
+        let mut src_h = 0u32;
+        frame.GetSize(&mut src_w, &mut src_h).ok()?;
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+
+        let (dst_w, dst_h) = if src_w > max_size || src_h > max_size {
+            let scale = (max_size as f32 / src_w as f32).min(max_size as f32 / src_h as f32);
+            (
+                ((src_w as f32 * scale).round() as u32).max(1),
+                ((src_h as f32 * scale).round() as u32).max(1),
+            )
+        } else {
+            (src_w, src_h)
+        };
+
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPRGBA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+
+        let mut pixels = vec![0u8; (dst_w * dst_h * 4) as usize];
+        let stride = dst_w * 4;
+
+        if dst_w != src_w || dst_h != src_h {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&converter, dst_w, dst_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            scaler.CopyPixels(null_mut(), stride, &mut pixels).ok()?;
+        } else {
+            converter.CopyPixels(null_mut(), stride, &mut pixels).ok()?;
+        }
+
+        Some(IconImage {
+            width: dst_w,
+            height: dst_h,
+            pixels,
+        })
+    }
+}
+
+/// Converts an `IconImage` into a 32x32 Win32 `HICON` (useful for custom tray icons).
+pub fn icon_image_to_hicon(img: &IconImage) -> Option<HICON> {
+    let size = 32u32;
+    let mut pixmap = Pixmap::new(size, size)?;
+    let src_ref = PixmapRef::from_bytes(&img.pixels, img.width, img.height)?;
+
+    let scale = (size as f32 / img.width as f32).min(size as f32 / img.height as f32);
+    let draw_w = img.width as f32 * scale;
+    let draw_h = img.height as f32 * scale;
+    let tx = (size as f32 - draw_w) / 2.0;
+    let ty = (size as f32 - draw_h) / 2.0;
+
+    let mut paint = PixmapPaint::default();
+    paint.quality = FilterQuality::Bilinear;
+    pixmap.draw_pixmap(
+        0,
+        0,
+        src_ref,
+        &paint,
+        Transform::from_scale(scale, scale).post_translate(tx, ty),
+        None,
+    );
+
+    let mut bgra = pixmap.take();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+
+    unsafe {
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size as i32;
+        bmi.bmiHeader.biHeight = -(size as i32);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+
+        let mut bits: *mut std::ffi::c_void = null_mut();
+        let hdc = CreateCompatibleDC(None);
+        let color_bmp: HBITMAP =
+            match CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = DeleteDC(hdc);
+                    return None;
+                }
+            };
+        if !bits.is_null() {
+            copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+        }
+        let _ = DeleteDC(hdc);
+
+        let mask_bmp = CreateBitmap(size as i32, size as i32, 1, 1, None);
+        let icon_info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+
+        let hicon = CreateIconIndirect(&icon_info).ok();
+        let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+        let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+        hicon
     }
 }
 
@@ -133,7 +327,7 @@ unsafe fn read_bitmap_bgra(hbm: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biHeight = -h;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB.0;
@@ -184,7 +378,6 @@ unsafe fn hbitmap_to_premultiplied_rgba(
         let a = if has_alpha {
             src[3]
         } else if let Some(ref mask) = mask_bgra {
-            // In Windows icon masks, white (255) = transparent, black (0) = opaque
             let m_idx = idx * 4;
             if m_idx < mask.len() && mask[m_idx] > 127 {
                 0
@@ -203,7 +396,6 @@ unsafe fn hbitmap_to_premultiplied_rgba(
             dst[2] = b;
             dst[3] = a;
         } else {
-            // Premultiply for tiny-skia
             let af = a as u16;
             dst[0] = ((r as u16 * af + 127) / 255) as u8;
             dst[1] = ((g as u16 * af + 127) / 255) as u8;
@@ -212,7 +404,7 @@ unsafe fn hbitmap_to_premultiplied_rgba(
         }
     }
 
-    let _ = HWND(std::ptr::null_mut());
+    let _ = HWND(null_mut());
     Some(IconImage {
         width: w,
         height: h,
