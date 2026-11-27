@@ -1,5 +1,14 @@
+# Rust build artifacts
 /target
 **/*.rs.bk
+
+# Compiled binaries & debug symbols
+*.exe
+*.dll
 *.pdb
 deskgrid-v*.exe
 
+# Local backups & OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
