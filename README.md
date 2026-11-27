@@ -95,7 +95,7 @@ Abra pelo menu de qualquer grupo ou da bandeja em **Editar CSS personalizado (`s
 
 ### Build & Run
 ```powershell
-git clone https://github.com/SEU_USUARIO/deskgrid.git
+git clone https://github.com/jp-girotto/deskgrid.git
 cd deskgrid
 
 # Executar testes unitários
